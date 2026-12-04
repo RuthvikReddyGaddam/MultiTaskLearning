@@ -8,14 +8,21 @@ from torch.utils.data import Sampler
 
 class EqualTaskBatchSampler(Sampler[List[int]]):
     """
-    BatchSampler for multi-task learning across 3 datasets (GLaS, MoNuSeg, MoNuSAC).
+    BatchSampler for multi-task learning across datasets.
     
-    Guarantees strict 2:1:1 task sampling per batch:
-      - Exactly half (batch_size // 2) samples from Dataset 0 (GLaS)
-      - Exactly one-quarter (batch_size // 4) samples from Dataset 1 (MoNuSeg)
-      - Exactly one-quarter (batch_size // 4) samples from Dataset 2 (MoNuSAC)
+    Supports:
+      - 3 datasets (GLaS, MoNuSeg, MoNuSAC):
+        Guarantees strict 2:1:1 task sampling per batch:
+          - Exactly half (batch_size // 2) samples from Dataset 0 (GLaS)
+          - Exactly one-quarter (batch_size // 4) samples from Dataset 1 (MoNuSeg)
+          - Exactly one-quarter (batch_size // 4) samples from Dataset 2 (MoNuSAC)
+        Batch size must be a multiple of 4 (e.g. 4, 8, 16, 24, 32).
 
-    Batch size must be a multiple of 8 (e.g. 8, 16, 24, 32).
+      - 2 datasets (GLaS, MoNuSAC):
+        Guarantees strict 1:1 task sampling per batch:
+          - Exactly half (batch_size // 2) samples from Dataset 0 (GLaS)
+          - Exactly half (batch_size // 2) samples from Dataset 1 (MoNuSAC)
+        Batch size must be a multiple of 2 (and multiple of 4 is preserved).
     
     Handles dataset size disparities via cyclic independent shuffling:
     When a smaller dataset exhausts its patches, its index pool is reshuffled
@@ -32,24 +39,37 @@ class EqualTaskBatchSampler(Sampler[List[int]]):
         generator: Optional[torch.Generator] = None,
         shuffle_within_batch: Optional[bool] = None,
     ):
-        if len(dataset_lengths) != 3:
-            raise ValueError(f"EqualTaskBatchSampler requires exactly 3 dataset lengths, got {len(dataset_lengths)}")
+        num_datasets = len(dataset_lengths)
+        if num_datasets not in (2, 3):
+            raise ValueError(f"EqualTaskBatchSampler requires 2 or 3 dataset lengths, got {num_datasets}")
         for i, l in enumerate(dataset_lengths):
             if l <= 0:
                 raise ValueError(f"Dataset length for dataset {i} must be > 0, got {l}")
 
-        if batch_size % 4 != 0:
-            raise ValueError(
-                f"batch_size ({batch_size}) must be a multiple of 4 (e.g. 4, 8, 16) to ensure "
-                f"2:1:1 task sampling (half GLaS, quarter MoNuSeg, quarter MoNuSAC)."
-            )
+        if num_datasets == 3:
+            if batch_size % 4 != 0:
+                raise ValueError(
+                    f"batch_size ({batch_size}) must be a multiple of 4 (e.g. 4, 8, 16) to ensure "
+                    f"2:1:1 task sampling (half GLaS, quarter MoNuSeg, quarter MoNuSAC)."
+                )
+            self.k_glas = batch_size // 2
+            self.k_monuseg = batch_size // 4
+            self.k_monusac = batch_size // 4
+            self.task_k = [self.k_glas, self.k_monuseg, self.k_monusac]
+        else:  # num_datasets == 2 (GLaS and MoNuSAC)
+            if batch_size % 2 != 0:
+                raise ValueError(
+                    f"batch_size ({batch_size}) must be an even number to ensure "
+                    f"1:1 task sampling (half GLaS, half MoNuSAC)."
+                )
+            self.k_glas = batch_size // 2
+            self.k_monuseg = 0
+            self.k_monusac = batch_size // 2
+            self.task_k = [self.k_glas, self.k_monusac]
 
+        self.num_datasets = num_datasets
         self.dataset_lengths = dataset_lengths
         self.batch_size = batch_size
-        self.k_glas = batch_size // 2
-        self.k_monuseg = batch_size // 4
-        self.k_monusac = batch_size // 4
-        self.task_k = [self.k_glas, self.k_monuseg, self.k_monusac]
         self.k = self.k_glas
         self.shuffle = shuffle
         self.shuffle_within_batch = shuffle if shuffle_within_batch is None else shuffle_within_batch
@@ -57,14 +77,9 @@ class EqualTaskBatchSampler(Sampler[List[int]]):
         self.generator = generator
 
         # Cumulative offsets to map local dataset index to global concatenated index
-        # Dataset 0 (GLaS):    [0, N0 - 1]
-        # Dataset 1 (MoNuSeg): [N0, N0 + N1 - 1]
-        # Dataset 2 (MoNuSAC): [N0 + N1, N0 + N1 + N2 - 1]
-        self.offsets = [
-            0,
-            dataset_lengths[0],
-            dataset_lengths[0] + dataset_lengths[1],
-        ]
+        self.offsets = [0]
+        for l in dataset_lengths[:-1]:
+            self.offsets.append(self.offsets[-1] + l)
         self.total_size = sum(dataset_lengths)
 
         # Epoch length calculation
@@ -89,11 +104,11 @@ class EqualTaskBatchSampler(Sampler[List[int]]):
     def __iter__(self) -> Iterator[List[int]]:
         # Initialize index pools and pointers for each dataset
         pools = [self._get_permutation(l).tolist() for l in self.dataset_lengths]
-        ptrs = [0, 0, 0]
+        ptrs = [0] * self.num_datasets
 
         for _ in range(self.num_batches):
             batch = []
-            for d_idx in range(3):
+            for d_idx in range(self.num_datasets):
                 d_len = self.dataset_lengths[d_idx]
                 offset = self.offsets[d_idx]
                 k_task = self.task_k[d_idx]

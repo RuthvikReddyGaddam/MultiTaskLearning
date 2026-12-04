@@ -6,9 +6,9 @@ import time
 from typing import Dict, Any, Optional
 import torch
 import torch.nn.functional as F
-from tqdm import tqdm
 
 from metrics.monusac_training_metrics import compute_dice_iou_binary, compute_multiclass_metrics
+from training.trainer_utils import format_loss_components
 
 
 class MultiTaskTrainer:
@@ -35,12 +35,14 @@ class MultiTaskTrainer:
         config: Dict[str, Any],
         scheduler: Optional[torch.optim.lr_scheduler._LRScheduler] = None,
         exp_dir: Optional[str] = None,
+        val_loader = None,
     ):
         self.model = model
-        self.criterion = criterion
+        self.device = device
+        self.criterion = criterion.to(device) if hasattr(criterion, "to") else criterion
         self.optimizer = optimizer
         self.train_loader = train_loader
-        self.device = device
+        self.val_loader = val_loader
         self.config = config
         self.scheduler = scheduler
 
@@ -112,6 +114,17 @@ class MultiTaskTrainer:
             torch.save(checkpoint, self.best_checkpoint_path)
             print(f"[*] Best checkpoint updated at epoch {epoch} (score: {self.best_score:.4f})")
 
+        # Export self-contained standalone model for inference without model class code
+        try:
+            from utils.checkpoint import export_standalone_model
+            last_standalone = os.path.splitext(self.last_checkpoint_path)[0] + "_standalone.pt"
+            export_standalone_model(self.model, save_path=last_standalone)
+            if is_best:
+                best_standalone = os.path.splitext(self.best_checkpoint_path)[0] + "_standalone.pt"
+                export_standalone_model(self.model, save_path=best_standalone)
+        except Exception as e:
+            print(f"[MultiTaskTrainer] Warning: Standalone model export skipped: {e}")
+
     def _log_history(self, epoch: int, metrics: Dict[str, float], run_time: float) -> None:
         """Appends one epoch metrics row to CSV file."""
         file_exists = os.path.exists(self.history_path)
@@ -127,6 +140,40 @@ class MultiTaskTrainer:
             for k, v in metrics.items():
                 row[k] = f"{v:.4f}" if isinstance(v, float) else v
             writer.writerow(row)
+
+    @staticmethod
+    def _log_nan_diagnostics(
+        stage: str,
+        batch_idx: int,
+        batch: Dict[str, Any],
+        images: torch.Tensor,
+        preds: Dict[str, Any],
+        batch_logs: Dict[str, Any],
+        bad_param: Optional[str] = None,
+    ) -> None:
+        patch_names = batch.get("patch_names", [])
+        img_finite = bool(torch.isfinite(images).all().item())
+        img_min = float(images.min().item()) if images.numel() > 0 else 0.0
+        img_max = float(images.max().item()) if images.numel() > 0 else 0.0
+
+        pred_stats = {}
+        if isinstance(preds, dict):
+            seen_ids = set()
+            for k, v in preds.items():
+                if torch.is_tensor(v) and id(v) not in seen_ids:
+                    seen_ids.add(id(v))
+                    absmax = float(torch.nan_to_num(v, nan=0.0, posinf=0.0, neginf=0.0).abs().max().item())
+                    pred_stats[k] = f"finite={bool(torch.isfinite(v).all().item())},absmax={absmax:.3e}"
+
+        scalar_logs = {
+            k: round(float(v.detach().item() if torch.is_tensor(v) else v), 5)
+            for k, v in (batch_logs or {}).items()
+        }
+        print(
+            f"\n[Warning] Batch {batch_idx + 1} skipped ({stage} non-finite). "
+            f"patches={patch_names}, img_finite={img_finite} [{img_min:.4f}, {img_max:.4f}], "
+            f"bad_param={bad_param}, preds={pred_stats}, logs={scalar_logs}"
+        )
 
     def train_one_epoch(self, epoch: int = 1) -> Dict[str, float]:
         """Runs one full training epoch across the multi-task balanced dataloader."""
@@ -148,57 +195,122 @@ class MultiTaskTrainer:
         monusac_cls_dice_sum, monusac_cls_iou_sum = 0.0, 0.0
         glas_neg_bg_sum, n_glas_neg = 0.0, 0
 
-        pbar = tqdm(
-            self.train_loader,
-            desc=f"[Epoch {epoch:03d}/{self.epochs:03d}]",
-            unit="batch",
-            leave=False,
-            dynamic_ncols=True,
-        )
-
         num_batches = len(self.train_loader)
         self.optimizer.zero_grad(set_to_none=True)
 
-        for batch_idx, batch in enumerate(pbar):
+        for batch_idx, batch in enumerate(self.train_loader):
             # Transfer strictly required tensors with non_blocking=True
             images = batch["image"].to(self.device, non_blocking=True)
             task_ids = batch["task_id"].to(self.device, non_blocking=True)
             target_4class = batch["target_4class"].to(self.device, non_blocking=True)
-            binary_masks = batch["binary_mask"].to(self.device, non_blocking=True)
+            binary_masks = (batch["binary_mask"].to(self.device, non_blocking=True) > 0).float()
             class_maps = batch["class_map"].to(self.device, non_blocking=True)
 
             batch_gpu = {
                 "image": images,
                 "task_id": task_ids,
+                "task_ids": task_ids,
                 "target_4class": target_4class,
-                "target_3class": target_4class,
+                "target_3class": batch["target_3class"].to(self.device, non_blocking=True) if "target_3class" in batch else target_4class,
                 "binary_mask": binary_masks,
                 "class_map": class_maps,
+                "hv_map": batch["hv_map"].to(self.device, non_blocking=True) if "hv_map" in batch and batch["hv_map"] is not None else None,
+                "sdf": batch["sdf"].to(self.device, non_blocking=True) if "sdf" in batch and batch["sdf"] is not None else None,
                 "is_gland": batch.get("is_gland"),
                 "is_monuseg": batch.get("is_monuseg"),
                 "is_monusac": batch.get("is_monusac"),
             }
             if "class_mask" in batch and batch["class_mask"] is not None:
                 batch_gpu["class_mask"] = batch["class_mask"].to(self.device, non_blocking=True)
+            if "loss_mask" in batch and batch["loss_mask"] is not None:
+                batch_gpu["loss_mask"] = batch["loss_mask"].to(self.device, non_blocking=True)
+            elif "mask" in batch and batch["mask"] is not None:
+                batch_gpu["loss_mask"] = batch["mask"].to(self.device, non_blocking=True)
 
             # Pure FP32 forward pass with sliced multi-task prediction head
-            preds = self.model(images, task_ids=task_ids)
+            try:
+                outputs = self.model(images, task_ids=task_ids)
+            except TypeError:
+                outputs = self.model(images)
+
+            if isinstance(outputs, (tuple, list)):
+                seg_out = outputs[0]
+                if len(outputs) >= 3:
+                    flow_out = outputs[1]
+                    cls_out = outputs[2]
+                elif len(outputs) == 2:
+                    if outputs[1].shape[1] == 2:
+                        flow_out = outputs[1]
+                        cls_out = None
+                    else:
+                        flow_out = None
+                        cls_out = outputs[1]
+                else:
+                    flow_out = None
+                    cls_out = None
+
+                preds = {
+                    "glas_seg": seg_out,
+                    "gland_seg": seg_out,
+                    "monuseg_seg": seg_out,
+                    "monusac_seg": seg_out,
+                    "segmentation": seg_out,
+                    "cell_seg": seg_out,
+                }
+                if flow_out is not None:
+                    preds.update({
+                        "glas_flow": flow_out,
+                        "gland_flow": flow_out,
+                        "monuseg_flow": flow_out,
+                        "monusac_flow": flow_out,
+                        "cell_flow": flow_out,
+                    })
+                if cls_out is not None:
+                    preds.update({
+                        "monusac_class": cls_out,
+                        "cell_class": cls_out,
+                        "classification": cls_out,
+                    })
+            elif isinstance(outputs, torch.Tensor):
+                preds = {
+                    "glas_seg": outputs,
+                    "gland_seg": outputs,
+                    "monuseg_seg": outputs,
+                    "monusac_seg": outputs,
+                    "segmentation": outputs,
+                    "cell_seg": outputs,
+                }
+            else:
+                preds = outputs
 
             # Compute decoupled multi-task loss
             loss, batch_logs = self.criterion(preds, batch_gpu)
 
             # Skip backward and optimizer step if loss is NaN or Inf to protect model weights
-            if torch.isnan(loss) or torch.isinf(loss):
-                print(f"\n[Warning] Batch {batch_idx + 1} produced {loss.item()} loss. Skipping batch update.")
+            if not torch.isfinite(loss):
+                self._log_nan_diagnostics("loss", batch_idx, batch, images, preds, batch_logs)
                 self.optimizer.zero_grad(set_to_none=True)
+                del loss
                 continue
 
             loss_scaled = loss / self.grad_accum_steps
             loss_scaled.backward()
 
             if (batch_idx + 1) % self.grad_accum_steps == 0 or (batch_idx + 1) == num_batches:
+                bad_param = None
+                for p_name, param in self.model.named_parameters():
+                    if param.grad is not None and not torch.isfinite(param.grad).all():
+                        bad_param = p_name
+                        break
+
                 # Gradient clipping to prevent gradient explosion and NaN weights
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                if bad_param is not None or not torch.isfinite(grad_norm):
+                    self._log_nan_diagnostics("grad", batch_idx, batch, images, preds, batch_logs, bad_param=bad_param)
+                    self.optimizer.zero_grad(set_to_none=True)
+                    del loss, loss_scaled
+                    continue
+
                 self.optimizer.step()
                 self.optimizer.zero_grad(set_to_none=True)
 
@@ -206,11 +318,6 @@ class MultiTaskTrainer:
             total_loss += cur_loss
             for k, v in batch_logs.items():
                 loss_components_accum[k] = loss_components_accum.get(k, 0.0) + float(v.detach() if isinstance(v, torch.Tensor) else v)
-
-            # Update progress bar metrics
-            avg_loss = total_loss / (batch_idx + 1)
-            lr = self.optimizer.param_groups[0]["lr"]
-            pbar.set_postfix({"loss": f"{cur_loss:.3f}", "avg": f"{avg_loss:.3f}", "lr": f"{lr:.1e}"})
 
             # Explicitly free batch computation tensors
             del loss, loss_scaled
@@ -305,17 +412,39 @@ class MultiTaskTrainer:
                 torch.cuda.empty_cache()
 
         total_cell_n = n_monuseg + n_monusac
-        overall_cell_dice = (monuseg_dice_sum + monusac_dice_sum) / max(1, total_cell_n)
-        overall_cell_iou = (monuseg_iou_sum + monusac_iou_sum) / max(1, total_cell_n)
+        # Derive task Dice scores directly from 1.0 - loss_dice when available (fallback to accumulator)
+        if "glas_dice" in loss_components_accum:
+            glas_bin_dice = max(0.0, 1.0 - (loss_components_accum["glas_dice"] / max(1, num_batches)))
+            glas_bin_iou = glas_bin_dice / (2.0 - glas_bin_dice + 1e-6)
+        else:
+            glas_bin_dice = glas_dice_sum / max(1, n_glas)
+            glas_bin_iou = glas_iou_sum / max(1, n_glas)
+
+        if "monuseg_dice" in loss_components_accum:
+            monuseg_bin_dice = max(0.0, 1.0 - (loss_components_accum["monuseg_dice"] / max(1, num_batches)))
+            monuseg_bin_iou = monuseg_bin_dice / (2.0 - monuseg_bin_dice + 1e-6)
+        else:
+            monuseg_bin_dice = monuseg_dice_sum / max(1, n_monuseg)
+            monuseg_bin_iou = monuseg_iou_sum / max(1, n_monuseg)
+
+        if "monusac_dice" in loss_components_accum:
+            monusac_bin_dice = max(0.0, 1.0 - (loss_components_accum["monusac_dice"] / max(1, num_batches)))
+            monusac_bin_iou = monusac_bin_dice / (2.0 - monusac_bin_dice + 1e-6)
+        else:
+            monusac_bin_dice = monusac_dice_sum / max(1, n_monusac)
+            monusac_bin_iou = monusac_iou_sum / max(1, n_monusac)
+
+        overall_cell_dice = (monuseg_bin_dice + monusac_bin_dice) / 2.0
+        overall_cell_iou = (monuseg_bin_iou + monusac_bin_iou) / 2.0
 
         metrics = {
             "loss": total_loss / max(1, num_batches),
-            "glas_bin_dice": glas_dice_sum / max(1, n_glas),
-            "glas_bin_iou": glas_iou_sum / max(1, n_glas),
-            "monuseg_bin_dice": monuseg_dice_sum / max(1, n_monuseg),
-            "monuseg_bin_iou": monuseg_iou_sum / max(1, n_monuseg),
-            "monusac_bin_dice": monusac_dice_sum / max(1, n_monusac),
-            "monusac_bin_iou": monusac_iou_sum / max(1, n_monusac),
+            "glas_bin_dice": glas_bin_dice,
+            "glas_bin_iou": glas_bin_iou,
+            "monuseg_bin_dice": monuseg_bin_dice,
+            "monuseg_bin_iou": monuseg_bin_iou,
+            "monusac_bin_dice": monusac_bin_dice,
+            "monusac_bin_iou": monusac_bin_iou,
             "cell_bin_dice": overall_cell_dice,
             "cell_bin_iou": overall_cell_iou,
             "monusac_cell_dice": monusac_cls_dice_sum / max(1, n_monusac),
@@ -335,40 +464,55 @@ class MultiTaskTrainer:
         num_batches = len(self.train_loader)
         batch_size = int(self.config.get("training", {}).get("batch_size", 8))
         total_patches_epoch = num_batches * batch_size
-        k_glas = batch_size // 2
-        k_monuseg = batch_size // 4
-        k_monusac = batch_size // 4
+        has_monuseg = getattr(dataset, "has_monuseg", True)
 
         print("\n" + "=" * 80)
         print("           [MultiTaskTrainer] DataLoader & Dataset Statistics")
         print("=" * 80)
         if dataset is not None:
             n_glas = len(getattr(dataset, "glas_dataset", []))
-            n_monuseg = len(getattr(dataset, "monuseg_dataset", []))
+            monuseg_ds = getattr(dataset, "monuseg_dataset", None)
+            n_monuseg = len(monuseg_ds) if monuseg_ds is not None else 0
             sac_ds = getattr(dataset, "monusac_dataset", [])
             n_monusac = len(sac_ds)
             if hasattr(sac_ds, "patches_per_class"):
-                sac_desc = f"{n_monusac:>6d} pseudo-patches ({sac_ds.patches_per_class}/class: 80 Epi, 80 Lym, 80 Neu, 80 Mac - 1:1:1:1)"
+                ppc = sac_ds.patches_per_class
+                sac_desc = f"{n_monusac:>6d} pseudo-patches ({ppc}/class: {ppc} Epi, {ppc} Lym, {ppc} Neu, {ppc} Mac - 1:1:1:1)"
             else:
                 sac_desc = f"{n_monusac:>6d} patches"
             print("Dataset Patch Pool:")
             print(f"  - GLaS (Glands):         {n_glas:>6d} patches")
-            print(f"  - MoNuSeg (Nuclei):      {n_monuseg:>6d} patches")
+            if has_monuseg:
+                print(f"  - MoNuSeg (Nuclei):      {n_monuseg:>6d} patches")
             print(f"  - MoNuSAC (Phenotypes):  {sac_desc}")
-            print(f"  - Combined Unique Pool:  {n_glas + n_monuseg + n_monusac:>6d} patches")
+            total_pool = n_glas + n_monuseg + n_monusac if has_monuseg else n_glas + n_monusac
+            print(f"  - Combined Unique Pool:  {total_pool:>6d} patches")
             print("-" * 80)
 
-        print("Per-Batch Composition (2:1:1 Ratio, Randomly Shuffled):")
-        print(f"  - Batch Size:            {batch_size:>6d} patches/batch")
-        print(f"    * GLaS (task 0):       {k_glas:>6d} patches ({k_glas/batch_size*100:.0f}%)")
-        print(f"    * MoNuSeg (task 1):    {k_monuseg:>6d} patches ({k_monuseg/batch_size*100:.0f}%)")
-        print(f"    * MoNuSAC (task 2):    {k_monusac:>6d} patches ({k_monuseg/batch_size*100:.0f}%)")
+        if has_monuseg:
+            k_glas = batch_size // 2
+            k_monuseg = batch_size // 4
+            k_monusac = batch_size // 4
+            print("Per-Batch Composition (2:1:1 Ratio, Randomly Shuffled):")
+            print(f"  - Batch Size:            {batch_size:>6d} patches/batch")
+            print(f"    * GLaS (task 0):       {k_glas:>6d} patches ({k_glas/batch_size*100:.0f}%)")
+            print(f"    * MoNuSeg (task 1):    {k_monuseg:>6d} patches ({k_monuseg/batch_size*100:.0f}%)")
+            print(f"    * MoNuSAC (task 2):    {k_monusac:>6d} patches ({k_monusac/batch_size*100:.0f}%)")
+        else:
+            k_glas = batch_size // 2
+            k_monuseg = 0
+            k_monusac = batch_size // 2
+            print("Per-Batch Composition (1:1 Ratio, Randomly Shuffled):")
+            print(f"  - Batch Size:            {batch_size:>6d} patches/batch")
+            print(f"    * GLaS (task 0):       {k_glas:>6d} patches ({k_glas/batch_size*100:.0f}%)")
+            print(f"    * MoNuSAC (task 2):    {k_monusac:>6d} patches ({k_monusac/batch_size*100:.0f}%)")
         print("-" * 80)
         print("Per-Epoch Sampling Statistics:")
         print(f"  - Total Batches / Epoch: {num_batches:>6d} batches")
         print(f"  - Total Patches / Epoch: {total_patches_epoch:>6d} patches")
         print(f"    * GLaS Sampled:        {num_batches * k_glas:>6d} patches/epoch")
-        print(f"    * MoNuSeg Sampled:     {num_batches * k_monuseg:>6d} patches/epoch")
+        if has_monuseg:
+            print(f"    * MoNuSeg Sampled:     {num_batches * k_monuseg:>6d} patches/epoch")
         print(f"    * MoNuSAC Sampled:     {num_batches * k_monusac:>6d} patches/epoch")
         print("=" * 80 + "\n")
 
@@ -389,38 +533,242 @@ class MultiTaskTrainer:
         for epoch in range(self.start_epoch, self.epochs + 1):
             t0 = time.time()
             metrics = self.train_one_epoch(epoch=epoch)
+            val_metrics = self.validate_one_epoch(epoch) if self.val_loader is not None else {}
 
             if self.scheduler is not None:
                 self.scheduler.step()
 
             run_time = time.time() - t0
-            # Composite score across tasks: gland dice + nuclei dice + cell dice
-            score = (
-                metrics["glas_bin_dice"]
-                + metrics["monuseg_bin_dice"]
-                + metrics["monusac_bin_dice"]
-                + metrics["monusac_cell_dice"]
-            )
+            # Composite score across tasks: prefer validation score if available, else training score
+            dataset = getattr(self.train_loader, "dataset", None)
+            has_monuseg = getattr(dataset, "has_monuseg", True)
+            if self.val_loader is not None and val_metrics:
+                score = val_metrics.get("val_score", 0.0)
+            else:
+                score = (
+                    metrics["glas_bin_dice"]
+                    + (metrics["monuseg_bin_dice"] if has_monuseg else 0.0)
+                    + metrics["monusac_bin_dice"]
+                    + metrics["monusac_cell_dice"]
+                )
             is_best = score > self.best_score
             if is_best:
                 self.best_score = score
                 self.best_epoch = epoch
 
-            self._save_checkpoint(epoch, is_best, metrics)
-            self._log_history(epoch, metrics, run_time)
+            combined_metrics = dict(metrics)
+            if val_metrics:
+                for vk, vv in val_metrics.items():
+                    combined_metrics[f"val_{vk}" if not vk.startswith("val_") else vk] = vv
+
+            self._save_checkpoint(epoch, is_best, combined_metrics)
+            self._log_history(epoch, combined_metrics, run_time)
+
+            non_loss_keys = {
+                "loss", "glas_bin_dice", "glas_bin_iou", "monuseg_bin_dice",
+                "monuseg_bin_iou", "monusac_bin_dice", "monusac_bin_iou",
+                "cell_bin_dice", "cell_bin_iou", "monusac_cell_dice",
+                "monusac_cell_iou", "glas_neg_bg_ratio"
+            }
+            loss_comps = {k: metrics[k] for k in metrics if k not in non_loss_keys}
+            comp_str = format_loss_components(loss_comps)
+            lr = self.optimizer.param_groups[0]["lr"]
+            best_marker = " *" if is_best else ""
+
+            val_str = ""
+            if self.val_loader is not None and val_metrics:
+                val_str = f" | Val Loss: {val_metrics.get('val_loss', 0.0):.4f} | Val Score: {val_metrics.get('val_score', 0.0):.4f}"
 
             print(
                 f"[Epoch {epoch:03d}/{self.epochs:03d}] "
-                f"Loss: {metrics['loss']:.4f} | "
-                f"GLaS: {metrics['glas_bin_dice']:.4f} | "
-                f"Shared Cell: {metrics['cell_bin_dice']:.4f} "
-                f"(Seg: {metrics['monuseg_bin_dice']:.4f}, SAC: {metrics['monusac_bin_dice']:.4f}) | "
-                f"MoNuSAC Pheno: {metrics['monusac_cell_dice']:.4f} | "
-                f"Score: {score:.4f} "
-                f"({'BEST' if is_best else ''}) | "
+                f"Loss: {metrics['loss']:.4f}{val_str} | "
+                f"Score: {score:.4f}{best_marker} | "
+                f"LR: {lr:.2e} | "
                 f"Time: {run_time:.1f}s"
             )
+            perf_parts = [
+                f"GLaS: {metrics['glas_bin_dice']:.4f}",
+            ]
+            if has_monuseg:
+                perf_parts.append(f"MoNuSeg: {metrics['monuseg_bin_dice']:.4f}")
+            perf_parts.extend([
+                f"MoNuSAC Seg: {metrics['monusac_bin_dice']:.4f}",
+                f"MoNuSAC Pheno: {metrics['monusac_cell_dice']:.4f}",
+                f"Shared Cell: {metrics['cell_bin_dice']:.4f}",
+            ])
+            print("  [Performance] " + " | ".join(perf_parts))
+            if self.val_loader is not None and val_metrics:
+                print(
+                    f"  [Validation] "
+                    f"GLaS: {val_metrics.get('val_glas_dice', 0.0):.4f} | "
+                    f"MoNuSeg: {val_metrics.get('val_monuseg_dice', 0.0):.4f} | "
+                    f"MoNuSAC: {val_metrics.get('val_monusac_dice', 0.0):.4f}"
+                )
+            if comp_str:
+                print(f"  [Loss Components] {comp_str}")
 
+        metric_name = "Best Val Score" if self.val_loader is not None else "Best composite score"
         print("-" * 80)
-        print(f"[MultiTaskTrainer] Multi-task training completed. Best composite score: {self.best_score:.4f} at epoch {self.best_epoch}")
+        print(f"[MultiTaskTrainer] Multi-task training completed. {metric_name}: {self.best_score:.4f} at epoch {self.best_epoch}")
+
+    def validate_one_epoch(self, epoch: int) -> Dict[str, float]:
+        if self.val_loader is None:
+            return {}
+
+        self.model.eval()
+        total_loss = 0.0
+        glas_dice_sum, n_glas = 0.0, 0
+        monuseg_dice_sum, n_monuseg = 0.0, 0
+        monusac_dice_sum, n_monusac = 0.0, 0
+        num_batches = len(self.val_loader)
+
+        with torch.no_grad():
+            for batch in self.val_loader:
+                batch_gpu = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
+                images = batch_gpu.get("image", batch_gpu.get("images"))
+                task_ids = batch_gpu.get("task_ids", batch_gpu.get("task_id"))
+                binary_masks = batch_gpu.get("binary_mask", batch_gpu.get("binary_masks"))
+
+                outputs = self.model(images, task_ids=task_ids)
+                if isinstance(outputs, (tuple, list)):
+                    seg_out = outputs[0]
+                    if len(outputs) >= 3:
+                        flow_out = outputs[1]
+                        cls_out = outputs[2]
+                    elif len(outputs) == 2:
+                        if outputs[1] is not None and outputs[1].shape[1] == 2:
+                            flow_out = outputs[1]
+                            cls_out = None
+                        else:
+                            flow_out = None
+                            cls_out = outputs[1]
+                    else:
+                        flow_out = None
+                        cls_out = None
+
+                    preds = {
+                        "glas_seg": seg_out,
+                        "gland_seg": seg_out,
+                        "monuseg_seg": seg_out,
+                        "monusac_seg": seg_out,
+                        "segmentation": seg_out,
+                        "cell_seg": seg_out,
+                    }
+                    if flow_out is not None:
+                        preds.update({
+                            "glas_flow": flow_out,
+                            "gland_flow": flow_out,
+                            "monuseg_flow": flow_out,
+                            "monusac_flow": flow_out,
+                            "cell_flow": flow_out,
+                        })
+                    if cls_out is not None:
+                        preds.update({
+                            "monusac_class": cls_out,
+                            "cell_class": cls_out,
+                            "classification": cls_out,
+                        })
+                elif isinstance(outputs, torch.Tensor):
+                    preds = {
+                        "glas_seg": outputs,
+                        "gland_seg": outputs,
+                        "monuseg_seg": outputs,
+                        "monusac_seg": outputs,
+                        "segmentation": outputs,
+                        "cell_seg": outputs,
+                    }
+                else:
+                    preds = outputs
+
+                loss, _ = self.criterion(preds, batch_gpu)
+                total_loss += float(loss.detach())
+
+                is_gland = (task_ids == 0)
+                is_monuseg = (task_ids == 1)
+                is_monusac = (task_ids == 2)
+                is_cell = is_monuseg | is_monusac
+
+                # 1. GLaS
+                k_g = int(is_gland.sum().item())
+                p_gland = preds.get("gland_seg", preds.get("glas_seg"))
+                if k_g > 0 and p_gland is not None and binary_masks is not None:
+                    if p_gland.shape[0] == images.shape[0]:
+                        p_gland = p_gland[is_gland]
+                    p_argmax = p_gland.argmax(dim=1) if p_gland.shape[1] > 1 else (torch.sigmoid(p_gland) > 0.5).long().squeeze(1)
+                    p_bin = ((p_argmax == 1) | (p_argmax == 2)).float().unsqueeze(1) if p_gland.shape[1] > 1 else p_argmax.float().unsqueeze(1)
+                    gt_glas = binary_masks[is_gland]
+                    d, _ = compute_dice_iou_binary(p_bin, gt_glas)
+                    glas_dice_sum += d * k_g
+                    n_glas += k_g
+
+                # 2. MoNuSeg
+                k_m = int(is_monuseg.sum().item())
+                p_cell_monuseg = preds.get("monuseg_seg")
+                if p_cell_monuseg is not None and p_cell_monuseg.shape[0] == images.shape[0]:
+                    p_cell_monuseg = p_cell_monuseg[is_monuseg]
+                elif p_cell_monuseg is None and "cell_seg" in preds:
+                    p_c = preds["cell_seg"]
+                    if p_c.shape[0] == images.shape[0]:
+                        p_cell_monuseg = p_c[is_monuseg]
+                    elif is_cell.any() and p_c.shape[0] == is_cell.sum().item():
+                        p_cell_monuseg = p_c[task_ids[is_cell] == 1]
+                    else:
+                        p_cell_monuseg = p_c
+
+                if k_m > 0 and p_cell_monuseg is not None and binary_masks is not None:
+                    p_argmax = p_cell_monuseg.argmax(dim=1) if p_cell_monuseg.shape[1] > 1 else (torch.sigmoid(p_cell_monuseg) > 0.5).long().squeeze(1)
+                    p_bin = ((p_argmax == 1) | (p_argmax == 2)).float().unsqueeze(1) if p_cell_monuseg.shape[1] > 1 else p_argmax.float().unsqueeze(1)
+                    gt_monuseg = binary_masks[is_monuseg]
+                    d, _ = compute_dice_iou_binary(p_bin, gt_monuseg)
+                    monuseg_dice_sum += d * k_m
+                    n_monuseg += k_m
+
+                # 3. MoNuSAC
+                k_s = int(is_monusac.sum().item())
+                p_cell_monusac = preds.get("monusac_seg")
+                if p_cell_monusac is not None and p_cell_monusac.shape[0] == images.shape[0]:
+                    p_cell_monusac = p_cell_monusac[is_monusac]
+                elif p_cell_monusac is None and "cell_seg" in preds:
+                    p_c = preds["cell_seg"]
+                    if p_c.shape[0] == images.shape[0]:
+                        p_cell_monusac = p_c[is_monusac]
+                    elif is_cell.any() and p_c.shape[0] == is_cell.sum().item():
+                        p_cell_monusac = p_c[task_ids[is_cell] == 2]
+                    else:
+                        p_cell_monusac = p_c
+
+                if k_s > 0 and p_cell_monusac is not None and binary_masks is not None:
+                    p_argmax = p_cell_monusac.argmax(dim=1) if p_cell_monusac.shape[1] > 1 else (torch.sigmoid(p_cell_monusac) > 0.5).long().squeeze(1)
+                    p_bin = ((p_argmax == 1) | (p_argmax == 2)).float().unsqueeze(1) if p_cell_monusac.shape[1] > 1 else p_argmax.float().unsqueeze(1)
+                    gt_monusac = binary_masks[is_monusac]
+                    d, _ = compute_dice_iou_binary(p_bin, gt_monusac)
+                    monusac_dice_sum += d * k_s
+                    n_monusac += k_s
+
+        val_glas_dice = glas_dice_sum / max(1, n_glas)
+        val_monusac_dice = monusac_dice_sum / max(1, n_monusac)
+        val_dataset = getattr(self.val_loader, "dataset", None)
+        has_monuseg = getattr(val_dataset, "has_monuseg", True)
+
+        if has_monuseg:
+            val_monuseg_dice = monuseg_dice_sum / max(1, n_monuseg)
+            val_score = (val_glas_dice + val_monuseg_dice + val_monusac_dice) / 3.0
+            val_dict = {
+                "val_loss": total_loss / max(1, num_batches),
+                "val_glas_dice": val_glas_dice,
+                "val_monuseg_dice": val_monuseg_dice,
+                "val_monusac_dice": val_monusac_dice,
+                "val_score": val_score,
+            }
+        else:
+            val_monuseg_dice = 0.0
+            val_score = (val_glas_dice + val_monusac_dice) / 2.0
+            val_dict = {
+                "val_loss": total_loss / max(1, num_batches),
+                "val_glas_dice": val_glas_dice,
+                "val_monusac_dice": val_monusac_dice,
+                "val_score": val_score,
+            }
+
+        return val_dict
 

@@ -48,9 +48,9 @@ from PIL import Image
 import torch
 
 from utils.test_utils import colorize_instance_mask, binary_to_instances, class4_to_instances
-from create_datasets.monuseg_utils import compute_4class_target_with_bottom_hat as monuseg_compute_4class
-from create_datasets.glas_utils import compute_4class_target_with_bottom_hat as glas_compute_4class
-from create_datasets.monusac_utils import compute_4class_target_with_bottom_hat as monusac_compute_4class
+from create_datasets.utils import compute_4class_target as monuseg_compute_4class
+from create_datasets.utils import compute_4class_target as glas_compute_4class
+from create_datasets.utils import compute_4class_target as monusac_compute_4class
 MONUSAC_CELL_NAMES = ["Epithelial", "Lymphocyte", "Neutrophil", "Macrophage"]
 
 
@@ -424,7 +424,7 @@ def generate_microscopic_zoom_figure(
     cr_inst = inst_mask[y1:y2, x1:x2]
     cr_bin = (cr_inst > 0).astype(np.uint8)
 
-    cr_t4 = monuseg_compute_4class(cr_inst)
+    cr_t4 = monuseg_compute_4class(cr_inst, se1_radius=0, se2_radius=7)
 
     k_close = 5
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close, k_close))
@@ -834,7 +834,7 @@ def main():
     m_mask = np.load(m_base / "binary_masks" / f"{m_id}.npy")
     m_inst = np.load(m_base / "instance_masks" / f"{m_id}.npy")
     m_sdf = np.load(m_base / "sdfs" / f"{m_id}.npy")
-    m_t4 = monuseg_compute_4class(m_inst)
+    m_t4 = monuseg_compute_4class(m_inst, se1_radius=0, se2_radius=7)
 
     m_fig = str(work_vis_dir / "monuseg_4channel_intermediates_512.png")
     m_stats = generate_4channel_overview_grid(
@@ -868,7 +868,7 @@ def main():
     g_mask = np.load(g_base / "binary_masks" / f"{g_id}.npy")
     g_inst = np.load(g_base / "instance_masks" / f"{g_id}.npy")
     g_sdf = np.load(g_base / "sdfs" / f"{g_id}.npy")
-    g_t4 = glas_compute_4class(g_inst)
+    g_t4 = glas_compute_4class(g_inst, se1_radius=0, se2_radius=15)
 
     g_fig = str(work_vis_dir / "glas_4channel_intermediates_512.png")
     g_stats = generate_4channel_overview_grid(
@@ -890,7 +890,7 @@ def main():
     s_mask = np.load(s_base / "binary_masks" / f"{s_id}.npy")
     s_inst = np.load(s_base / "instance_masks" / f"{s_id}.npy")  # [4, 512, 512]
     s_sdf = np.load(s_base / "sdfs" / f"{s_id}.npy")
-    s_t4 = monusac_compute_4class(s_inst)
+    s_t4 = monusac_compute_4class(s_inst, se1_radius=0, se2_radius=7)
 
     s_fig = str(work_vis_dir / "monusac_4channel_intermediates_512.png")
     s_stats = generate_monusac_4channel_grid(

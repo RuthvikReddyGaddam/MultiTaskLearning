@@ -1,0 +1,125 @@
+experiment:
+  name: multitask_glas_monusac_concat_geometric_jreg_ce_binary_512px_sde_gray_k3
+  seed: 42
+  output_dir: outputs/multitask_glas_monusac/multitask_glas_monusac_geometric_jreg_ce_512
+  log_dir: logs/multitask_glas_monusac/multitask_glas_monusac_geometric_jreg_ce_512
+dataset:
+  name: multitask
+  subsets:
+  - glas
+  - monusac
+  patch_size: 512
+  image_size: 512
+  num_classes: 5
+  num_workers: 4
+  pin_memory: true
+  glas_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/glas_train_patch_512
+  monusac_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/monusac_train_patch_512
+  class_balance_monusac: true
+  patches_per_class: 80
+  glas_val_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/glas_val_patch_512
+  monusac_val_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/monusac_val_patch_512
+model:
+  name: concat_downsample_attention
+  multitask: true
+  approach: binary
+  num_classes: 1
+  encoder:
+    sde_block: Full
+    sd_conv_type: gray
+    bottleneck_kernel: 3
+    in_channels: 3
+    encoder_channels:
+    - 64
+    - 128
+    - 128
+    - 256
+    sde_r: 3
+  geometric_encoder:
+    in_channels: 3
+    encoder_channels:
+    - 64
+    - 128
+    - 128
+    - 256
+  decoder:
+    decoder_channels:
+    - 256
+    - 128
+    - 128
+    - 64
+    skip_channels:
+    - 128
+    - 128
+    - 64
+    embed_dim: 128
+    num_heads: 4
+    sde_block:
+    - Full
+    - Full
+    - Full
+    r:
+    - 16
+    - 16
+    - 8
+    pooled_sizes:
+    - - 16
+      - 16
+    - - 16
+      - 16
+    - - 32
+      - 32
+    - - 32
+      - 32
+    dropout: 0.0
+  heads:
+    segmentation:
+      enabled: true
+      num_classes: 1
+      num_gland_classes: 1
+      num_cell_classes: 1
+    classification:
+      enabled: true
+      num_classes: 5
+training:
+  epochs: 300
+  batch_size: 4
+  gradient_accumulation_steps: 2
+optimizer:
+  name: AdamW
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+scheduler:
+  name: CosineAnnealingLR
+  T_max: 300
+  eta_min: 1.0e-06
+  warmup_epochs: 5
+loss:
+  name: multitask
+  glas_weight: 1.0
+  monusac_weight: 1.0
+  bce_weight: 1.0
+  dice_weight: 1.0
+  class_ce_weight: 1.0
+  class_dice_weight: 1.0
+  class_j_weight: 1.0
+  topology_weight: 0.0
+  lambda_const: 0.5
+checkpoint:
+  path: checkpoints/multitask_glas_monusac
+  resume: true
+  save_best: true
+  save_last: true
+test:
+  glas_data_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/glas_test
+  monusac_data_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/monusac_test
+  tnbc_data_dir: /cluster/VAST/civalab/users/rgnm9/newimp/data/TNBC_NucleiSegmentation
+  patch_size: 512
+  stride: 256
+  overlap: 0.5
+  batch_size: 4
+  min_size: 30
+  save_dir: eval_results/multitask_glas_monusac/multitask_glas_monusac_geometric_jreg_ce_512
+  save_predictions: true
+  save_visuals: true
+  checkpoint_path: checkpoints/multitask_glas_monusac/multitask_glas_monusac_concat_geometric_jreg_ce_binary_512px_sde_gray_k3/best.pt

@@ -1,252 +1,212 @@
 # create_datasets/glas_patchify.py
-
 import argparse
-import sys
 from pathlib import Path
-
-CURRENT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = CURRENT_DIR.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-if str(CURRENT_DIR) not in sys.path:
-    sys.path.insert(0, str(CURRENT_DIR))
-
+import sys
 from typing import Optional
 import numpy as np
-from glas_utils import (
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from create_datasets.utils import (
+    load_full_sample,
     get_patch_starts,
-    compute_instance_sdf,
-    extract_inside_distance,
-    compute_inside_distance_map,
-    compute_centroid_distance_map,
-    compute_inside_distance_and_hv,
-    compute_hv_gradients,
-    compute_3class_target,
-    compute_4class_target_with_bottom_hat,
-    save_patch_heptaplet,
-    save_patch_pentaplet,
-    save_patch_triplet,
-    save_patch_quadruplet,
-    save_full_image_preview,
+    pad_patch_reflect,
+    pad_and_recalculate_gt_if_needed,
+    save_patch,
 )
+from create_datasets.plot_utils import save_full_image_preview
 
 
 def patchify_glas_dataset(
     data_dir: Path,
     output_dir: Path,
-    patch_size: int = 256,
-    touching_radius: int = 4,
-    gap_kernel_size: int = 15,
-    save_hv: bool = True,
-    save_3class: bool = True,
-    save_4class: bool = True,
-    normalize_hv: bool = True,
+    patch_size: int = 512,
+    stride: Optional[int] = None,
     save_previews: bool = True,
     preview_dir: Optional[Path] = None,
+    se1_radius: int = 0,
+    se2_radius: int = 15,
+    flow_pad: int = 1,
+    flow_per_instance: bool = True,
+    flow_smooth: bool = False,
+    flow_normalize: bool = True,
+    flow_use_gpu: bool = False,
+    flow_gaussian_sigma: float = 1.5,
 ) -> None:
     dirs = {
         "images": output_dir / "images",
-        "binary_masks": output_dir / "binary_masks",
         "instance_masks": output_dir / "instance_masks",
+        "binary_masks": output_dir / "binary_masks",
+        "boundary_masks": output_dir / "boundary_masks",
         "sdfs": output_dir / "sdfs",
+        "hv_maps": output_dir / "hv_maps",
+        "targets_3class": output_dir / "targets_3class",
+        "targets_4class": output_dir / "targets_4class",
+        "loss_masks": output_dir / "loss_masks",
+        "valid_masks": output_dir / "valid_masks",
     }
-    if save_3class:
-        dirs["targets_3class"] = output_dir / "targets_3class"
-    if save_4class:
-        dirs["targets_4class"] = output_dir / "targets_4class"
-    if save_hv:
-        dirs["hv_maps"] = output_dir / "hv_maps"
-
     for d in dirs.values():
         d.mkdir(parents=True, exist_ok=True)
 
     if save_previews:
-        if preview_dir is None:
-            preview_dir = PROJECT_ROOT / "data" / "glas_full_previews"
+        preview_dir = preview_dir or (data_dir.parent / "previews" / "glas")
         preview_dir.mkdir(parents=True, exist_ok=True)
-        print(f"Full-size PNG previews will be saved to: {preview_dir}")
 
-    image_files = sorted([
-        f for f in data_dir.glob("train_*.npy")
-        if "_anno" not in f.stem and "_binary" not in f.stem
-    ])
-    print(f"Found {len(image_files)} full images in {data_dir}")
-    print(f"Patch size: {patch_size}x{patch_size}")
+    # Find all sample directories containing image.npy
+    sample_dirs = sorted([d for d in data_dir.iterdir() if d.is_dir() and (d / "image.npy").exists()])
+    print(f"Found {len(sample_dirs)} full images in {data_dir}")
 
     total_patches = 0
-    for idx, img_path in enumerate(image_files, start=1):
-        base_name = img_path.stem
-        mask_path = data_dir / f"{base_name}_anno.npy"
+    for idx, s_dir in enumerate(sample_dirs, start=1):
+        sample_name = s_dir.name
+        data = load_full_sample(s_dir)
 
-        # 1. Load full image and instance mask
-        image = np.load(img_path)
-        instance_mask = np.load(mask_path)
-        h, w = image.shape[:2]
+        image = data["image"]
+        mask = data["mask"]
+        sdf = data["sdf"]
+        hv_map = data["hv_map"]
+        t3 = data["target_3class"]
+        t4 = data["target_4class"]
+        boundary_map = data.get("boundary_map")
+        if boundary_map is None and mask is not None:
+            from create_datasets.utils import compute_instance_boundary_maps
+            boundary_map = compute_instance_boundary_maps(mask)
 
-        # Ensure image is at least patch_size in both dimensions (pad with white background and 0 mask)
-        if h < patch_size or w < patch_size:
-            pad_h = max(0, patch_size - h)
-            pad_w = max(0, patch_size - w)
-            image = np.pad(image, ((0, pad_h), (0, pad_w), (0, 0)), mode="constant", constant_values=255)
-            instance_mask = np.pad(instance_mask, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=0)
-            h, w = image.shape[:2]
-
-        # 2. Compute full-size SDF, 3-class target, 4-class target, and HV flow
-        sdf = compute_instance_sdf(instance_mask)
-        target_3class = compute_3class_target(instance_mask) if save_3class else None
-        target_4class = compute_4class_target_with_bottom_hat(
-            instance_mask,
-            kernel_size=gap_kernel_size,
-            touching_radius=touching_radius,
-        ) if save_4class else None
-
-        # Optional HV flow map calculation
-        hv_map = None
-        dist_map = None
-        gx = None
-        gy = None
-        if save_hv:
-            dist_map, gx, gy = compute_inside_distance_and_hv(instance_mask, method="sobel")
-            hv_map = np.stack([gx, gy], axis=0)  # [2, H, W]
-
-        binary_mask = (instance_mask > 0).astype(np.uint8)
-
-        # 3. Plot full-size images, masks, and maps before patching
-        if save_previews:
-            preview_file = preview_dir / f"{base_name}_full_preview.png"
+        if save_previews and preview_dir is not None:
             save_full_image_preview(
-                preview_file,
+                preview_dir / f"{sample_name}.png",
                 image=image,
-                instance_mask=instance_mask,
+                mask=mask,
                 sdf=sdf,
-                dist_map=dist_map,
-                gx=gx,
-                gy=gy,
-                target_3class=target_3class,
-                target_4class=target_4class,
-                binary_mask=binary_mask,
-                title=f"{base_name} ({h}x{w})",
+                hv_map=hv_map,
+                target_3class=t3,
+                target_4class=t4,
+                title=sample_name,
+                se1_radius=se1_radius,
+                se2_radius=se2_radius,
+                flow_pad=flow_pad,
+                flow_per_instance=flow_per_instance,
+                flow_smooth=flow_smooth,
+                flow_normalize=flow_normalize,
+                flow_use_gpu=flow_use_gpu,
+                flow_gaussian_sigma=flow_gaussian_sigma,
             )
 
-        # 4. Extract patches: images, binary masks, instance masks, sdfs, 3-class, 4-class, flows
-        y_starts = get_patch_starts(h, patch_size)
-        x_starts = get_patch_starts(w, patch_size)
+        # If image is smaller than patch_size, reflect-pad and recalculate all GT on the padded canvas
+        image, mask, sdf, hv_map, t3, t4, boundary_map, loss_mask = pad_and_recalculate_gt_if_needed(
+            image=image,
+            mask=mask,
+            patch_size=patch_size,
+            sdf=sdf,
+            hv_map=hv_map,
+            target_3class=t3,
+            target_4class=t4,
+            boundary_map=boundary_map,
+            se1_radius=se1_radius,
+            se2_radius=se2_radius,
+            flow_pad=flow_pad,
+            flow_per_instance=flow_per_instance,
+            flow_smooth=flow_smooth,
+            flow_normalize=flow_normalize,
+            flow_use_gpu=flow_use_gpu,
+            flow_gaussian_sigma=flow_gaussian_sigma,
+        )
 
-        patch_idx = 0
+        h, w = image.shape[:2]
+        y_starts = get_patch_starts(h, patch_size, stride)
+        x_starts = get_patch_starts(w, patch_size, stride)
+
         for y in y_starts:
             for x in x_starts:
-                img_patch = image[y:y + patch_size, x:x + patch_size]
-                mask_patch = instance_mask[y:y + patch_size, x:x + patch_size]
-                bin_patch = (mask_patch > 0).astype(np.float32)
-                sdf_patch = sdf[y:y + patch_size, x:x + patch_size]
-                t3_patch = target_3class[y:y + patch_size, x:x + patch_size] if target_3class is not None else None
-                t4_patch = target_4class[y:y + patch_size, x:x + patch_size] if target_4class is not None else None
-                hv_patch = hv_map[:, y:y + patch_size, x:x + patch_size] if hv_map is not None else None
+                patch_name = f"{sample_name}_y{y}_x{x}"
+                img_p = image[y : y + patch_size, x : x + patch_size]
+                mask_p = mask[y : y + patch_size, x : x + patch_size]
+                sdf_p = sdf[y : y + patch_size, x : x + patch_size] if sdf is not None else None
+                hv_p = hv_map[:, y : y + patch_size, x : x + patch_size] if hv_map is not None else None
+                t3_p = t3[y : y + patch_size, x : x + patch_size] if t3 is not None else None
+                t4_p = t4[y : y + patch_size, x : x + patch_size] if t4 is not None else None
+                bound_p = boundary_map[y : y + patch_size, x : x + patch_size] if boundary_map is not None else None
+                loss_p = loss_mask[y : y + patch_size, x : x + patch_size] if loss_mask is not None else None
 
-                patch_name = f"{base_name}_patch_{patch_idx:04d}"
-                save_patch_heptaplet(
-                    dirs=dirs,
-                    patch_name=patch_name,
-                    image_patch=img_patch,
-                    binary_mask_patch=bin_patch,
-                    instance_mask_patch=mask_patch,
-                    sdf_patch=sdf_patch,
-                    target_3class_patch=t3_patch,
-                    target_4class_patch=t4_patch,
-                    hv_patch=hv_patch,
+                img_p, mask_p, sdf_p, hv_p, t3_p, t4_p, bound_p, loss_p = pad_patch_reflect(
+                    image=img_p,
+                    mask=mask_p,
+                    patch_size=patch_size,
+                    sdf=sdf_p,
+                    hv_map=hv_p,
+                    target_3class=t3_p,
+                    target_4class=t4_p,
+                    boundary_map=bound_p,
+                    loss_mask=loss_p,
                 )
 
-                patch_idx += 1
+                save_patch(dirs, patch_name, img_p, mask_p, sdf_p, hv_p, t3_p, t4_p, boundary_map=bound_p, loss_mask=loss_p)
                 total_patches += 1
 
-        print(f"[{idx}/{len(image_files)}] {base_name}: extracted {patch_idx} patches (starts Y={len(y_starts)}, X={len(x_starts)})")
+        print(f"[{idx}/{len(sample_dirs)}] Processed {sample_name}")
 
-    print(f"Successfully patchified GlaS dataset into {output_dir} ({total_patches} total patches)")
+    print(f"Finished patchifying GlaS: saved {total_patches} patches to {output_dir}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Patchify GlaS images, instance masks, and compute full-image SDFs and HV maps.")
-    parser.add_argument(
-        "--data_dir",
-        type=Path,
-        default=PROJECT_ROOT / "data" / "glas_train",
-        help="Path to folder containing full GlaS train .npy images and masks.",
-    )
-    parser.add_argument(
-        "--patch_size",
-        type=int,
-        default=256,
-        help="Dynamic patch size (default: 256).",
-    )
-    parser.add_argument(
-        "--touching_radius",
-        type=int,
-        default=4,
-        help="Pixel radius to expand touching gland boundary interface (default: 4).",
-    )
-    parser.add_argument(
-        "--gap_kernel_size",
-        type=int,
-        default=15,
-        help="Diameter of Bottom-Hat morphological kernel in pixels to capture wider inter-gland stromal gap clefts (default: 15).",
-    )
-    parser.add_argument(
-        "--output_dir",
-        type=Path,
-        default=None,
-        help="Path to output patch directory. Defaults to data/glas_train_patch_<patch_size>.",
-    )
-    parser.add_argument(
-        "--save_hv",
-        action="store_true",
-        default=True,
-        help="Derive and save horizontal and vertical (HV) maps from full-size inside cell distance transform.",
-    )
-    parser.add_argument(
-        "--save_3class",
-        action="store_true",
-        default=True,
-        help="Compute and save 3-class J-loss targets (0: BG, 1: Interior, 2: Boundary).",
-    )
-    parser.add_argument(
-        "--save_4class",
-        action="store_true",
-        default=True,
-        help="Compute and save 4-class J-loss targets (0: BG, 1: Interior, 2: Boundary, 3: Gap).",
-    )
-    parser.add_argument(
-        "--normalize_hv",
-        action="store_true",
-        default=True,
-        help="Normalize HV gradients per nucleus to [-1, 1] (default: True).",
-    )
-    parser.add_argument(
-        "--save_previews",
-        action="store_true",
-        default=True,
-        help="Save PNG previews of whole-size images, masks, and HV maps before patchifying (default: True).",
-    )
-    parser.add_argument(
-        "--preview_dir",
-        type=Path,
-        default=None,
-        help="Directory to save whole-size PNG previews (defaults to data/glas_full_previews).",
-    )
+    parser = argparse.ArgumentParser(description="Patchify GlaS precomputed full representations.")
+    parser.add_argument("--config", type=Path, default=None, help="Optional YAML config path.")
+    parser.add_argument("--data_dir", type=Path, default=None)
+    parser.add_argument("--output_dir", type=Path, default=None)
+    parser.add_argument("--patch_size", type=int, default=None)
+    parser.add_argument("--stride", type=int, default=None)
+    parser.add_argument("--save_previews", action="store_true", default=True, help="Save full-size previews in data folder (default: True).")
+    parser.add_argument("--no_previews", action="store_false", dest="save_previews", help="Disable preview generation.")
+    parser.add_argument("--preview_dir", type=Path, default=None, help="Directory to save full-size previews (defaults to data/previews/glas).")
+    parser.add_argument("--se1_radius", type=int, default=0, help="JCell structuring element 1 radius (default: 0).")
+    parser.add_argument("--se2_radius", type=int, default=15, help="JCell structuring element 2 radius (default: 15).")
+    parser.add_argument("--flow_pad", type=int, default=1, help="Omnipose flow computation padding (default: 1).")
+    parser.add_argument("--flow_per_instance", action="store_true", default=True, help="Compute Omnipose flows per instance (default: True).")
+    parser.add_argument("--no_flow_per_instance", action="store_false", dest="flow_per_instance", help="Disable per-instance Omnipose flow computation.")
+    parser.add_argument("--flow_smooth", action="store_true", default=False, help="Smooth Omnipose flow fields (default: False).")
+    parser.add_argument("--flow_normalize", action="store_true", default=True, help="Normalize Omnipose flow fields (default: True).")
+    parser.add_argument("--no_flow_normalize", action="store_false", dest="flow_normalize", help="Disable Omnipose flow normalization.")
+    parser.add_argument("--flow_use_gpu", action="store_true", default=False, help="Use GPU for Omnipose flow computation (default: False).")
+    parser.add_argument("--flow_gaussian_sigma", type=float, default=1.5, help="Sigma for single-step Gaussian smoothing on Eikonal distance field.")
     args = parser.parse_args()
 
-    out_dir = args.output_dir or (PROJECT_ROOT / "data" / f"glas_train_patch_{args.patch_size}")
+    data_dir = args.data_dir
+    output_dir = args.output_dir
+    patch_size = args.patch_size
+
+    if args.config and args.config.exists():
+        import yaml
+        with open(args.config) as f:
+            cfg = yaml.safe_load(f)
+        ds_cfg = cfg.get("dataset", {})
+        if patch_size is None:
+            patch_size = ds_cfg.get("patch_size", 512)
+        if output_dir is None and "data_dir" in ds_cfg:
+            output_dir = Path(ds_cfg["data_dir"])
+        elif output_dir is None and "glas_dir" in ds_cfg:
+            output_dir = Path(ds_cfg["glas_dir"])
+
+    data_dir = data_dir or (PROJECT_ROOT / "data" / "glas_train_full")
+    patch_size = patch_size or 512
+    output_dir = output_dir or (PROJECT_ROOT / "data" / f"glas_train_patch_{patch_size}")
+
     patchify_glas_dataset(
-        args.data_dir,
-        out_dir,
-        args.patch_size,
-        touching_radius=args.touching_radius,
-        gap_kernel_size=args.gap_kernel_size,
-        save_hv=args.save_hv,
-        save_3class=args.save_3class,
-        save_4class=args.save_4class,
-        normalize_hv=args.normalize_hv,
+        data_dir=data_dir,
+        output_dir=output_dir,
+        patch_size=patch_size,
+        stride=args.stride,
         save_previews=args.save_previews,
         preview_dir=args.preview_dir,
+        se1_radius=args.se1_radius,
+        se2_radius=args.se2_radius,
+        flow_pad=args.flow_pad,
+        flow_per_instance=args.flow_per_instance,
+        flow_smooth=args.flow_smooth,
+        flow_normalize=args.flow_normalize,
+        flow_use_gpu=args.flow_use_gpu,
+        flow_gaussian_sigma=args.flow_gaussian_sigma,
     )
 
 

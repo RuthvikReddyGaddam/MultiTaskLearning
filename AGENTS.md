@@ -20,7 +20,7 @@ Whenever you add, modify, or refactor any code in this repository:
 
 ## 2. Invariants & Architectural Rules
 1. **Batch Sampling Contract**:
-   - Batch size must remain a multiple of 8 (e.g. 8, 16, 24).
+   - Batch size must remain a multiple of 4 (e.g. 4, 8, 16, 24).
    - The 2:1:1 ratio ($B/2$ GLaS, $B/4$ MoNuSeg, $B/4$ MoNuSAC) is strict.
    - Patches are randomly shuffled within the batch. Never use hardcoded positional slices like `batch[:4]`; always use boolean task masks (`is_gland = task_ids == 0`, `is_monuseg = task_ids == 1`, `is_monusac = task_ids == 2`).
 2. **Deterministic FP32**:

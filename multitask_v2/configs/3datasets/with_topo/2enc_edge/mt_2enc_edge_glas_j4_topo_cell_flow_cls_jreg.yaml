@@ -1,0 +1,197 @@
+# 2-Encoder (Image + EdgeMap) Two-Decoder Multi-Task Config — 3-Dataset (GLaS + MoNuSeg + MoNuSAC, 1:2:2)
+#   - gland_decoder (512px GLaS): 4-ch J-Reg + Dice (Full Boundary Class 2 + Gap Class 3) + TopologyLoss(SDF, w=0.5)
+#   - cell_decoder  (256px MoNuSeg + MoNuSAC): 1-ch Binary + 2-ch (Fy, Fx) Flow + MoNuSAC Phenotype CE + J-Reg + BatchDice
+
+experiment:
+  name: mt_2enc_edge_glas_j4_topo_cell_flow_cls_jreg
+  seed: 42
+  log_dir: logs/multitask
+dataset:
+  subsets:
+  - glas
+  - monuseg
+  - monusac
+  glas_patch_size: 512
+  cell_patch_size: 256
+  glas_dir: data/glas_train_patch_512
+  glas_val_dir: data/glas_val_patch_512
+  monuseg_dir: data/monuseg_train_patch_256
+  monuseg_val_dir: data/monuseg_val_patch_256
+  monusac_dir: data/monusac_train_patch_256
+  monusac_val_dir: data/monusac_val_patch_256
+  class_balance_monusac: true
+  patches_per_class: 160
+  glas_use_full_boundary: true
+  color_jitter: true
+  num_workers: 4
+  pin_memory: true
+  task_ratio:
+  - 1
+  - 2
+  - 2
+model:
+  name: two_encoder_two_decoders
+  multitask: true
+  approach: cell_flow
+  enable_cell_flow: true
+  image_encoder:
+    in_channels: 3
+    encoder_channels:
+    - 64
+    - 128
+    - 128
+    - 256
+    sde_r: 3
+    sde_block: Full
+    sd_conv_type: gray
+    bottleneck_kernel: 3
+  gland_decoder:
+    decoder_channels:
+    - 256
+    - 128
+    - 128
+    - 64
+    skip_channels:
+    - 128
+    - 128
+    - 64
+    embed_dim: 128
+    num_heads: 4
+    sde_block:
+    - SE_only
+    - Full
+    - Full
+    r:
+    - 16
+    - 16
+    - 8
+    pooled_sizes:
+    - - 32
+      - 32
+    - - 32
+      - 32
+    - - 64
+      - 64
+    - - 64
+      - 64
+    dropout: 0.1
+  cell_decoder:
+    decoder_channels:
+    - 256
+    - 128
+    - 128
+    - 64
+    skip_channels:
+    - 128
+    - 128
+    - 64
+    embed_dim: 128
+    num_heads: 4
+    sde_block:
+    - SE_only
+    - Full
+    - Full
+    r:
+    - 16
+    - 16
+    - 8
+    pooled_sizes:
+    - - 16
+      - 16
+    - - 16
+      - 16
+    - - 32
+      - 32
+    - - 32
+      - 32
+    dropout: 0.1
+  heads:
+    segmentation:
+      num_gland_classes: 4
+      num_cell_classes: 1
+      gland_num_layers: 1
+      cell_num_layers: 1
+    flow:
+      num_layers: 1
+    classification:
+      num_classes: 5
+      num_layers: 2
+  edgemap_encoder:
+    enabled: true
+    in_channels: 3
+    encoder_channels:
+    - 64
+    - 128
+    - 128
+    - 256
+loss:
+  name: multitask
+  task_weights:
+    glas: 1.0
+    monuseg: 1.0
+    monusac: 1.2
+  glas:
+    approach: 4class_j
+    bce_weight: 0.0
+    ce_weight: 1.0
+    dice_weight: 1.0
+    j_reg_weight: 0.1
+    lambda_const: 0.5
+    topology_weight: 0.5
+    flow_weight: 0.0
+  monuseg:
+    approach: flow
+    bce_weight: 1.0
+    dice_weight: 1.0
+    flow_weight: 1.0
+    flow_l1_weight: 1.0
+    flow_norm_weight: 1.0
+    flow_cosine_weight: 0.5
+    flow_bg_weight: 0.5
+  monusac:
+    approach: flow
+    bce_weight: 1.0
+    dice_weight: 1.0
+    flow_weight: 1.0
+    flow_l1_weight: 1.0
+    flow_norm_weight: 1.0
+    flow_cosine_weight: 0.5
+    flow_bg_weight: 0.5
+    class_ce_weight: 1.0
+    class_j_weight: 0.1
+    class_dice_weight: 1.0
+    class_dice_include_background: false
+    class_dice_batch_dice: true
+    class_dice_ignore_empty: true
+training:
+  epochs: 300
+  batch_size: 10
+  gradient_accumulation_steps: 1
+  optimizer: adamw
+  lr: 0.0002
+  weight_decay: 0.0001
+  scheduler: cosine
+  warmup_epochs: 5
+  min_lr: 1.0e-06
+test:
+  datasets:
+  - glas
+  - monuseg
+  - monusac
+  - tnbc
+  glas_data_dir: data/glas_test
+  monuseg_data_dir: data/MoNuSegTestData
+  monusac_data_dir: data/MoNuSAC Testing Data and Annotations
+  tnbc_data_dir: data/TNBC_NucleiSegmentation
+  glas_patch_size: 512
+  glas_stride: 256
+  cell_patch_size: 256
+  cell_stride: 128
+  batch_size: 4
+  flow_method: flow_cut
+  save_dir: eval_results/multitask/mt_2enc_edge_glas_j4_topo_cell_flow_cls_jreg
+  save_visuals: true
+  checkpoint_path: checkpoints/multitask/mt_2enc_edge_glas_j4_topo_cell_flow_cls_jreg/best.pt
+checkpoint:
+  path: checkpoints/multitask
+  resume: true

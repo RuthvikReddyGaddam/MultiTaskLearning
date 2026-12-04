@@ -1,86 +1,82 @@
 # datasets/multitask_augment.py
 
 from typing import Dict, Any, Optional
-import random
 import torch
-from torchvision.transforms import v2
+from datasets.transforms import get_train_transforms, TorchvisionTrainTransform
 
 
 class MultiTaskSpatialAugmentor:
     """
-    Synchronous spatial and appearance augmentation for multi-task pathology patches.
+    Synchronous spatial and appearance augmentation for multi-task pathology patches
+    powered by torchvision v2 transforms.
     Transforms:
       - 'image':          [3, H, W] float32 in [0, 1]
-      - 'mask':           [1, H, W] float32 binary mask
+      - 'binary_mask':    [1, H, W] float32 binary mask
+      - 'mask':           [1, H, W] float32 valid loss mask (if loss_mask present)
+      - 'loss_mask':      [1, H, W] float32 valid tissue mask
       - 'instance_mask':  [1, H, W] or [H, W] int64 instance mask
       - 'sdf':            [1, H, W] float32 signed distance map
       - 'class_mask':     Optional [5, H, W] float32 multi-class mask
       - 'class_map':      Optional [H, W] int64 multi-class semantic map
+      - 'target_4class':  [H, W] int64 4-class target
+      - 'target_3class':  [H, W] int64 3-class target
     """
     def __init__(
         self,
         p_hflip: float = 0.5,
         p_vflip: float = 0.5,
         p_rot90: float = 0.5,
+        p_flip: Optional[float] = None,
         color_jitter: bool = True,
+        min_valid_pixels: int = 64,
+        **kwargs,
     ):
-        self.p_hflip = p_hflip
-        self.p_vflip = p_vflip
-        self.p_rot90 = p_rot90
-        self.color_jitter = color_jitter
-        if color_jitter:
-            self.jitter = v2.ColorJitter(
-                brightness=0.15,
-                contrast=0.15,
-                saturation=0.10,
-                hue=0.02,
-            )
-        else:
-            self.jitter = None
+        if p_flip is not None:
+            p_hflip = p_flip
+            p_vflip = p_flip
+
+        self.min_valid_pixels = int(min_valid_pixels)
+        p_jitter = 0.30 if color_jitter else 0.0
+
+        self.transform = get_train_transforms(
+            p_hflip=p_hflip,
+            p_vflip=p_vflip,
+            p_rot90=p_rot90,
+            p_jitter=p_jitter,
+            **kwargs,
+        )
+        safe_kwargs = dict(kwargs)
+        safe_kwargs["p_affine"] = 0.0
+        safe_kwargs["p_elastic"] = 0.0
+        self.safe_transform = get_train_transforms(
+            p_hflip=p_hflip,
+            p_vflip=p_vflip,
+            p_rot90=p_rot90,
+            p_jitter=p_jitter,
+            **safe_kwargs,
+        )
 
     def __call__(self, sample: Dict[str, Any]) -> Dict[str, Any]:
-        # 1. Random Horizontal Flip
-        if random.random() < self.p_hflip:
-            sample["image"] = torch.flip(sample["image"], dims=[-1])
-            sample["binary_mask"] = torch.flip(sample["binary_mask"], dims=[-1])
-            sample["target_4class"] = torch.flip(sample["target_4class"], dims=[-1])
-            sample["class_map"] = torch.flip(sample["class_map"], dims=[-1])
-            if "mask" in sample:
-                sample["mask"] = sample["binary_mask"]
-            if "target_3class" in sample:
-                sample["target_3class"] = sample["target_4class"]
-            if "class_mask" in sample and sample["class_mask"] is not None:
-                sample["class_mask"] = torch.flip(sample["class_mask"], dims=[-1])
+        orig_sample = {
+            k: (v.clone() if torch.is_tensor(v) else v)
+            for k, v in sample.items()
+        }
+        has_loss_mask = "loss_mask" in orig_sample and orig_sample["loss_mask"] is not None
+        orig_valid = float((orig_sample["loss_mask"] > 0.5).sum().item()) if has_loss_mask else 0.0
 
-        # 2. Random Vertical Flip
-        if random.random() < self.p_vflip:
-            sample["image"] = torch.flip(sample["image"], dims=[-2])
-            sample["binary_mask"] = torch.flip(sample["binary_mask"], dims=[-2])
-            sample["target_4class"] = torch.flip(sample["target_4class"], dims=[-2])
-            sample["class_map"] = torch.flip(sample["class_map"], dims=[-2])
-            if "mask" in sample:
-                sample["mask"] = sample["binary_mask"]
-            if "target_3class" in sample:
-                sample["target_3class"] = sample["target_4class"]
-            if "class_mask" in sample and sample["class_mask"] is not None:
-                sample["class_mask"] = torch.flip(sample["class_mask"], dims=[-2])
+        sample = self.transform(sample)
 
-        # 3. Random 90-degree Rotation
-        if random.random() < self.p_rot90:
-            k = random.choice([1, 2, 3])
-            sample["image"] = torch.rot90(sample["image"], k=k, dims=[-2, -1])
-            sample["binary_mask"] = torch.rot90(sample["binary_mask"], k=k, dims=[-2, -1])
-            sample["target_4class"] = torch.rot90(sample["target_4class"], k=k, dims=[-2, -1])
-            sample["class_map"] = torch.rot90(sample["class_map"], k=k, dims=[-2, -1])
-            if "mask" in sample:
-                sample["mask"] = sample["binary_mask"]
-            if "target_3class" in sample:
-                sample["target_3class"] = sample["target_4class"]
-            if "class_mask" in sample and sample["class_mask"] is not None:
-                sample["class_mask"] = torch.rot90(sample["class_mask"], k=k, dims=[-2, -1])
+        if (
+            has_loss_mask
+            and orig_valid >= self.min_valid_pixels
+            and float((sample["loss_mask"] > 0.5).sum().item()) < self.min_valid_pixels
+        ):
+            sample = self.safe_transform(orig_sample)
 
-        # 4. Color Jitter
-        if self.jitter is not None and random.random() < 0.3:
-            sample["image"] = self.jitter(sample["image"])
+        if "loss_mask" in sample and sample["loss_mask"] is not None:
+            sample["mask"] = sample["loss_mask"]
+            if "class_map" in sample and sample["class_map"] is not None:
+                invalid = sample["loss_mask"].squeeze(0) < 0.5
+                sample["class_map"] = sample["class_map"].masked_fill(invalid, -1)
 
         return sample

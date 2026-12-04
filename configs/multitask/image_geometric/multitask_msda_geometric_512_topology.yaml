@@ -1,0 +1,142 @@
+experiment:
+  name: multitask_concat_geometric_4class_j_512px_sde_gray_k3_topology
+  seed: 42
+  output_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/outputs/multitask
+  log_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/logs/multitask
+dataset:
+  name: multitask
+  patch_size: 512
+  image_size: 512
+  num_classes: 5
+  num_workers: 2
+  pin_memory: true
+  glas_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/glas_train_patch_512
+  monuseg_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/monuseg_train_patch_512
+  monusac_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/monusac_train_patch_512
+  monusac_resample_size: 600
+  class_weights:
+    background: 0.05
+    epithelial: 1.0
+    lymphocyte: 1.0
+    neutrophil: 5.0
+    macrophage: 10.0
+  glas_val_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/glas_val_patch_512
+  monuseg_val_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/monuseg_val_patch_512
+  monusac_val_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/monusac_val_patch_512
+model:
+  name: msda_geometric
+  decoder_type: msda
+  aux_encoder: geometric
+  multitask: true
+  approach: 4class_j
+  encoder:
+    sde_block: Full
+    sd_conv_type: gray
+    bottleneck_kernel: 3
+    in_channels: 3
+    encoder_channels:
+    - 64
+    - 128
+    - 128
+    - 256
+    sde_r: 3
+  geometric_encoder:
+    in_channels: 3
+    encoder_channels:
+    - 64
+    - 128
+    - 128
+    - 256
+  decoder:
+    decoder_channels:
+    - 256
+    - 128
+    - 128
+    - 64
+    skip_channels:
+    - 128
+    - 128
+    - 64
+    embed_dim: 128
+    num_heads: 4
+    num_points: 4
+    r:
+    - 16
+    - 16
+    - 16
+    dropout: 0.0
+  heads:
+    approach: 4class_j
+    segmentation:
+      enabled: true
+      num_gland_classes: 4
+      num_cell_classes: 4
+    classification:
+      enabled: true
+      num_classes: 5
+training:
+  epochs: 300
+  batch_size: 8
+  gradient_accumulation_steps: 2
+optimizer:
+  name: AdamW
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+scheduler:
+  name: CosineAnnealingLR
+  T_max: 300
+  eta_min: 1.0e-06
+  warmup_epochs: 5
+loss:
+  name: multitask
+  task_weights:
+    glas: 1.0
+    monuseg: 1.0
+    monusac: 1.0
+  glas:
+    ce_weight: 1.0
+    dice_weight: 1.0
+    topology_weight: 0.0
+    j_reg_weight: 0.1
+    lambda_const: 0.5
+    flow_weight: 0.0
+  monuseg:
+    ce_weight: 1.0
+    dice_weight: 1.0
+    topology_weight: 0.0
+    j_reg_weight: 1.0
+    lambda_const: 0.5
+    flow_weight: 0.0
+  monusac:
+    ce_weight: 1.0
+    dice_weight: 1.0
+    topology_weight: 0.0
+    j_reg_weight: 1.0
+    lambda_const: 0.5
+    class_ce_weight: 1.0
+    class_dice_weight: 1.0
+    flow_weight: 0.0
+  topology_weight: 1.0
+  topo_alpha: 0.5
+  topo_beta: 0.5
+  topo_a: 3.0
+  topo_k: 1.0
+  topo_s: 2.0
+checkpoint:
+  path: checkpoints/multitask
+  resume: true
+  save_best: true
+  save_last: true
+test:
+  glas_data_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/glas_test
+  monuseg_data_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/monuseg_test
+  monusac_data_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/monusac_test
+  tnbc_data_dir: /cluster/VAST/civalab/users/rgnm9/newimp/data/TNBC_NucleiSegmentation
+  patch_size: 512
+  stride: 256
+  overlap: 0.5
+  batch_size: 4
+  save_dir: eval_results/multitask/multitask_msda_geometric_4class_512_topology
+  save_predictions: true
+  save_visuals: true
+  checkpoint_path: checkpoints/multitask/multitask_msda_geometric_4class_512/best.pt

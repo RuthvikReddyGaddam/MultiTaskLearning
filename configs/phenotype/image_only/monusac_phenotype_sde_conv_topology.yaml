@@ -1,0 +1,91 @@
+experiment:
+  name: monusac_4class_j_sde_conv_decoder_512px_sde_gray_k3_topology
+  seed: 42
+  output_dir: outputs/phenotype/monusac_sde_conv
+  log_dir: logs/phenotype/monusac_sde_conv
+dataset:
+  name: monusac
+  patch_size: 512
+  image_size: 512
+  num_workers: 2
+  pin_memory: true
+  data_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/monusac_train_patch_512
+  val_data_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/monusac_val_patch_512
+model:
+  name: sde_conv_decoder
+  task: monusac
+  approach: 4class_j
+  encoder:
+    sde_block: Full
+    sd_conv_type: gray
+    bottleneck_kernel: 3
+    in_channels: 3
+    encoder_channels:
+    - 64
+    - 128
+    - 128
+    - 256
+    sde_r: 3
+  decoder:
+    decoder_channels:
+    - 256
+    - 128
+    - 128
+    - 64
+    skip_channels:
+    - 128
+    - 128
+    - 64
+    r:
+    - 16
+    - 16
+    - 8
+  heads:
+    segmentation:
+      enabled: true
+      num_classes: 4
+    classification:
+      enabled: true
+      num_classes: 5
+training:
+  epochs: 300
+  batch_size: 4
+  gradient_accumulation_steps: 2
+optimizer:
+  name: Adam
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+scheduler:
+  name: CosineAnnealingLR
+  T_max: 300
+  eta_min: 1.0e-06
+loss:
+  name: single
+  ce_weight: 1.0
+  dice_weight: 1.0
+  j_reg_weight: 1.0
+  lambda_const: 0.5
+  power: 1
+  class_ce_weight: 1.0
+  class_dice_weight: 1.0
+  topology_weight: 1.0
+  topo_alpha: 0.5
+  topo_beta: 0.5
+  topo_a: 3.0
+  topo_k: 1.0
+  topo_s: 2.0
+checkpoint:
+  path: checkpoints/phenotype
+  resume: true
+  save_best: true
+  save_last: true
+test:
+  data_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/monusac_test
+  patch_size: 512
+  stride: 256
+  overlap: 0.5
+  batch_size: 4
+  save_dir: eval_results/phenotype/monusac
+  save_predictions: true
+  save_visuals: true
+  checkpoint_path: checkpoints/phenotype/monusac_phenotype_sde_conv_512_topology_512/best.pt

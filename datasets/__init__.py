@@ -1,68 +1,31 @@
 # datasets/__init__.py
+"""
+Datasets package organized by training approach:
+  - Binary segmentation: BinarySegmentationDataset, create_binary_dataloader
+  - 4-Class J-Reg segmentation: JReg4ClassDataset, create_4class_dataloader
+  - Flow / HV regression: FlowRegressionDataset, create_flow_dataloader
+  - Phenotype classification: PhenotypeClassificationDataset, create_phenotype_dataloader
+  - Multi-task joint learning: MultiTaskDataset, create_multitask_dataloader
+"""
 
-from datasets.utils import (
-    PatchSample,
-    load_patch_paths,
-    create_monusac_class_maps,
-    apply_patch_transforms,
-    build_dataloader,
-    resolve_patch_dir,
-    load_config,
-    compute_or_load_patch_class_stats,
-    parse_class_weights,
-    compute_patch_sampling_weights,
-    CLASS_NAMES,
-    ALL_CLASS_NAMES,
-)
-from datasets.transforms import (
-    get_train_transforms,
-    get_test_transforms,
-)
-from datasets.glas_dataset import GlasDataset
-from datasets.glas_dataloader import create_glas_dataloaders, get_glas_dataloader
-
-from datasets.monuseg_dataset import MoNuSegDataset
-from datasets.monuseg_dataloader import create_monuseg_dataloaders, get_monuseg_dataloader
-
-from datasets.monusac_dataset import (
-    MoNuSACDataset,
-    ClassBalancedMoNuSACDataset,
-)
-from datasets.monusac_dataloader import create_monusac_dataloaders, get_monusac_dataloader
-
-from datasets.multitask_augment import MultiTaskSpatialAugmentor
-from datasets.multitask_sampler import EqualTaskBatchSampler
-from datasets.multitask_collate import MultiTaskCollateFn
-from datasets.multitask_dataset import MultiTaskDataset, build_multitask_dataloader
+from datasets.dataset_binary import BinarySegmentationDataset, create_binary_dataloader
+from datasets.dataset_4class_j import JReg4ClassDataset, create_4class_dataloader
+from datasets.dataset_flow import FlowRegressionDataset, create_flow_dataloader
+from datasets.dataset_phenotype import PhenotypeClassificationDataset, create_phenotype_dataloader
+from datasets.dataset_multitask import MultiTaskDataset, create_multitask_dataloader, create_multitask_val_dataloader
+from datasets.monusac_sampler import ClassBalancedMoNuSACDataset
 
 __all__ = [
-    "PatchSample",
-    "load_patch_paths",
-    "create_monusac_class_maps",
-    "apply_patch_transforms",
-    "build_dataloader",
-    "resolve_patch_dir",
-    "load_config",
-    "compute_or_load_patch_class_stats",
-    "parse_class_weights",
-    "compute_patch_sampling_weights",
-    "CLASS_NAMES",
-    "ALL_CLASS_NAMES",
-    "get_train_transforms",
-    "get_test_transforms",
-    "GlasDataset",
-    "create_glas_dataloaders",
-    "get_glas_dataloader",
-    "MoNuSegDataset",
-    "create_monuseg_dataloaders",
-    "get_monuseg_dataloader",
-    "MoNuSACDataset",
-    "ClassBalancedMoNuSACDataset",
-    "create_monusac_dataloaders",
-    "get_monusac_dataloader",
-    "MultiTaskSpatialAugmentor",
-    "EqualTaskBatchSampler",
-    "MultiTaskCollateFn",
+    "BinarySegmentationDataset",
+    "create_binary_dataloader",
+    "JReg4ClassDataset",
+    "create_4class_dataloader",
+    "FlowRegressionDataset",
+    "create_flow_dataloader",
+    "PhenotypeClassificationDataset",
+    "create_phenotype_dataloader",
     "MultiTaskDataset",
-    "build_multitask_dataloader",
+    "create_multitask_dataloader",
+    "create_multitask_val_dataloader",
+    "ClassBalancedMoNuSACDataset",
 ]

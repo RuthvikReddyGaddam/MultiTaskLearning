@@ -8,7 +8,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.utils import (
+from scripts.script_utils import (
     load_yaml_config,
     setup_experiment,
     cleanup_experiment,
@@ -17,7 +17,7 @@ from scripts.utils import (
     print_model_summary,
 )
 from scripts.build_models import build_model
-from datasets import build_multitask_dataloader
+from datasets.dataset_multitask import create_multitask_dataloader, create_multitask_val_dataloader
 from scripts.build_losses import build_loss
 from training.trainer_multitask import MultiTaskTrainer
 
@@ -43,83 +43,72 @@ def main():
         scheduler = build_scheduler(optimizer, config)
 
         # 4. Multi-Task Balanced DataLoader (512x512 with EqualTaskBatchSampler)
-        dataset_cfg = config.get("dataset", {})
         training_cfg = config.get("training", {})
         batch_size = int(training_cfg.get("batch_size", 8))
-        patch_size = int(dataset_cfg.get("patch_size", 512))
-        num_workers = int(dataset_cfg.get("num_workers", 4))
-        pin_memory = bool(dataset_cfg.get("pin_memory", True))
 
-        glas_dir = dataset_cfg.get("glas_dir")
-        monuseg_dir = dataset_cfg.get("monuseg_dir")
-        monusac_dir = dataset_cfg.get("monusac_dir")
-        class_balance_monusac = bool(dataset_cfg.get("class_balance_monusac", True))
-        patches_per_class = int(dataset_cfg.get("patches_per_class", 80))
-        class_weights = dataset_cfg.get("class_weights")
-        steps_per_epoch = training_cfg.get("steps_per_epoch", 160)
-        if steps_per_epoch is not None:
-            steps_per_epoch = int(steps_per_epoch)
-
-        train_loader = build_multitask_dataloader(
-            glas_dir=glas_dir,
-            monuseg_dir=monuseg_dir,
-            monusac_dir=monusac_dir,
-            patch_size=patch_size,
-            batch_size=batch_size,
-            num_workers=num_workers,
-            pin_memory=pin_memory,
-            steps_per_epoch=steps_per_epoch,
-            class_balance_monusac=class_balance_monusac,
-            patches_per_class=patches_per_class,
-            class_weights=class_weights,
-            augment=True,
-        )
+        train_loader = create_multitask_dataloader(config)
 
         dataset = train_loader.dataset
         sac_ds = dataset.monusac_dataset
-        if hasattr(sac_ds, "patches_per_class"):
-            sac_info = f"{len(sac_ds)} pseudo-patches ({sac_ds.patches_per_class}/class: 80 Epi, 80 Lym, 80 Neu, 80 Mac - 1:1:1:1)"
-        else:
-            sac_info = f"{len(sac_ds)} patches"
-
+        sac_info = f"{len(sac_ds)} patches"
         num_batches = len(train_loader)
         total_patches_epoch = num_batches * batch_size
-        k_glas = batch_size // 2
-        k_monuseg = batch_size // 4
-        k_monusac = batch_size // 4
+        has_monuseg = getattr(dataset, "has_monuseg", True)
 
         print("\n" + "=" * 80)
         print("                  MULTI-TASK DATALOADER STATISTICS")
         print("=" * 80)
         print("Raw Dataset Patch Pools:")
         print(f"  - GLaS (Gland Segmentation):           {len(dataset.glas_dataset):>6d} patches")
-        print(f"  - MoNuSeg (Nuclei Segmentation):       {len(dataset.monuseg_dataset):>6d} patches")
+        if has_monuseg:
+            print(f"  - MoNuSeg (Nuclei Segmentation):       {len(dataset.monuseg_dataset):>6d} patches")
         print(f"  - MoNuSAC (Nuclei + Phenotype):        {len(sac_ds):>6d} patches ({sac_info})")
         print(f"  - Total Combined Unique Pool:          {len(dataset):>6d} patches")
         print("-" * 80)
-        print("Batch Sampling (Strict 2:1:1 Balanced Ratio, Shuffled):")
-        print(f"  - Batch Size:                          {batch_size:>6d} patches/batch")
-        print(f"    * GLaS (task 0):                     {k_glas:>6d} patches/batch ({k_glas/batch_size*100:.0f}%)")
-        print(f"    * MoNuSeg (task 1):                  {k_monuseg:>6d} patches/batch ({k_monuseg/batch_size*100:.0f}%)")
-        print(f"    * MoNuSAC (task 2):                  {k_monusac:>6d} patches/batch ({k_monusac/batch_size*100:.0f}%)")
+        if has_monuseg:
+            k_glas = batch_size // 2
+            k_monuseg = batch_size // 4
+            k_monusac = batch_size // 4
+            print("Batch Sampling (Strict 2:1:1 Balanced Ratio, Shuffled):")
+            print(f"  - Batch Size:                          {batch_size:>6d} patches/batch")
+            print(f"    * GLaS (task 0):                     {k_glas:>6d} patches/batch ({k_glas/batch_size*100:.0f}%)")
+            print(f"    * MoNuSeg (task 1):                  {k_monuseg:>6d} patches/batch ({k_monuseg/batch_size*100:.0f}%)")
+            print(f"    * MoNuSAC (task 2):                  {k_monusac:>6d} patches/batch ({k_monusac/batch_size*100:.0f}%)")
+        else:
+            k_glas = batch_size // 2
+            k_monuseg = 0
+            k_monusac = batch_size // 2
+            print("Batch Sampling (Strict 1:1 Balanced Ratio, Shuffled):")
+            print(f"  - Batch Size:                          {batch_size:>6d} patches/batch")
+            print(f"    * GLaS (task 0):                     {k_glas:>6d} patches/batch ({k_glas/batch_size*100:.0f}%)")
+            print(f"    * MoNuSAC (task 2):                  {k_monusac:>6d} patches/batch ({k_monusac/batch_size*100:.0f}%)")
         print("-" * 80)
         print("Epoch Throughput Statistics:")
         print(f"  - Total Batches per Epoch:             {num_batches:>6d} batches")
         print(f"  - Total Patches processed per Epoch:   {total_patches_epoch:>6d} patches")
         print(f"    * GLaS patches per epoch:            {num_batches * k_glas:>6d} patches/epoch")
-        print(f"    * MoNuSeg patches per epoch:         {num_batches * k_monuseg:>6d} patches/epoch")
+        if has_monuseg:
+            print(f"    * MoNuSeg patches per epoch:         {num_batches * k_monuseg:>6d} patches/epoch")
         print(f"    * MoNuSAC patches per epoch:         {num_batches * k_monusac:>6d} patches/epoch")
         print("=" * 80 + "\n")
 
         # 5. Multi-Task Loss Function
-        criterion = build_loss(config)
+        criterion = build_loss(config).to(device)
 
-        # 6. Run MultiTaskTrainer
+        # 6. Multi-Task Validation DataLoader
+        val_loader = create_multitask_val_dataloader(config)
+        if val_loader is not None:
+            print(f"[MultiTaskTrainer] Validation DataLoader initialized with {len(val_loader.dataset)} patches ({len(val_loader)} batches).")
+        else:
+            print("[MultiTaskTrainer] No validation DataLoader configured (val_loader=None).")
+
+        # 7. Run MultiTaskTrainer
         trainer = MultiTaskTrainer(
             model=model,
             criterion=criterion,
             optimizer=optimizer,
             train_loader=train_loader,
+            val_loader=val_loader,
             device=device,
             config=config,
             scheduler=scheduler,

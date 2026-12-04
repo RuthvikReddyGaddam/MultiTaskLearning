@@ -1,0 +1,16 @@
+# .gitignore
+__pycache__/
+*.py[cod]
+*$py.class
+*.pt
+*.pth
+data
+outputs/
+logs/
+checkpoints/
+eval_results/
+.ipynb_checkpoints/
+nohup_logs/
+slurm_logs/*.out
+slurm_logs/*.err
+.venv*/

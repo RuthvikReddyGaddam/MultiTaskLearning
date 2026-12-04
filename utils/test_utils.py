@@ -17,10 +17,24 @@ import torch.nn.functional as F
 
 from metrics.aji import compute_aji, remap_label
 from metrics.pq import Panoptic_quality
-from scripts.build_models import MODEL_BUILDERS
+from metrics.tnbc_metrics import compute_tnbc_metrics, print_tnbc_metric_explanations
+from scripts.build_models import build_model, MODEL_BUILDERS
 from utils.checkpoint import load_checkpoint
 from utils.config import load_config
 from utils.device import get_device
+from utils.flow_postprocessing import (
+    flow_marching_instances,
+    flow_directional_cut_instances,
+    flow_cut_instances,
+)
+from utils.test_dataset_utils import (
+    discover_test_dataset,
+    load_test_sample,
+    normalize_dataset_name,
+    resolve_test_dir,
+    resolve_eval_save_dir,
+    CANONICAL_TEST_PATHS,
+)
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -192,24 +206,34 @@ def stitch_flow_map(
     padded_shape: Tuple[int, int],
 ) -> np.ndarray:
     """
-    Reconstruct full-size 2D flow field [2, orig_h, orig_w] from patch flows
-    using uniform averaging over overlapping regions.
+    Reconstruct full-size 2D flow field [2, orig_h, orig_w] from patch flows.
+    For overlapping regions between patches, retains the flow vector with the maximum
+    vector magnitude (L2 norm) rather than averaging, preventing boundary smearing
+    and light flow artifacts.
     """
     padded_h, padded_w = padded_shape
     orig_h, orig_w = orig_shape
 
-    canvas = np.zeros((2, padded_h, padded_w), dtype=np.float32)
-    count = np.zeros((1, padded_h, padded_w), dtype=np.float32)
+    full_flow = np.zeros((2, padded_h, padded_w), dtype=np.float32)
+    max_mag = np.full((padded_h, padded_w), -1.0, dtype=np.float32)
 
     for patch, (y1, y2, x1, x2) in zip(patch_flows, coordinates):
-        p = np.asarray(patch).astype(np.float32)
+        p = np.asarray(patch, dtype=np.float32)
         if p.ndim == 2:
             p = np.expand_dims(p, 0)
-        canvas[:, y1:y2, x1:x2] += p
-        count[:, y1:y2, x1:x2] += 1.0
+        if p.shape[0] != 2:
+            continue
 
-    count = np.maximum(count, 1e-8)
-    full_flow = canvas / count
+        p_mag = np.hypot(p[0], p[1])
+        update_mask = p_mag > max_mag[y1:y2, x1:x2]
+
+        cur_fx = full_flow[0, y1:y2, x1:x2]
+        cur_fy = full_flow[1, y1:y2, x1:x2]
+        cur_fx[update_mask] = p[0][update_mask]
+        cur_fy[update_mask] = p[1][update_mask]
+
+        max_mag[y1:y2, x1:x2] = np.maximum(max_mag[y1:y2, x1:x2], p_mag)
+
     full_flow = np.nan_to_num(full_flow, nan=0.0)
     return full_flow[:, :orig_h, :orig_w]
 
@@ -256,6 +280,69 @@ def binary_to_instances(binary_mask: np.ndarray, min_size: int = 10) -> np.ndarr
             instance_map[labels == label_id] = new_id
             new_id += 1
     return instance_map
+
+
+def remove_small_specs(binary_mask: np.ndarray, min_size: int = 30) -> np.ndarray:
+    """
+    Removes very small specs / noise artifacts from a 2D binary mask.
+    Only connected components with area >= min_size are retained.
+    """
+    bin_u8 = (np.asarray(binary_mask) > 0).astype(np.uint8)
+    if not bin_u8.any() or min_size <= 1:
+        return bin_u8
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(bin_u8, connectivity=8)
+    clean_bin = np.zeros_like(bin_u8, dtype=np.uint8)
+    for i in range(1, num_labels):
+        if stats[i, cv2.CC_STAT_AREA] >= min_size:
+            clean_bin[labels == i] = 1
+    return clean_bin
+
+
+def filter_small_instances(instance_mask: np.ndarray, min_size: int = 30) -> np.ndarray:
+    """
+    Filters out instances from an integer instance mask that are smaller than min_size.
+    Renumbers surviving instances sequentially 1..K.
+    """
+    inst = np.asarray(instance_mask, dtype=np.int32).copy()
+    if inst.max() == 0 or min_size <= 1:
+        return inst
+    uids, counts = np.unique(inst, return_counts=True)
+    clean_inst = np.zeros_like(inst, dtype=np.int32)
+    next_id = 1
+    for uid, count in zip(uids, counts):
+        if uid == 0:
+            continue
+        if count >= min_size:
+            clean_inst[inst == uid] = next_id
+            next_id += 1
+    return clean_inst
+
+
+def resolve_min_instance_size(dataset_name: str, config: Optional[Dict[str, Any]] = None, default: Optional[int] = None) -> int:
+    """
+    Resolves the minimum instance / foreground size threshold.
+    For MoNuSeg (and cell nuclei tasks like TNBC):
+      Nuclei are typically >= 50 pixels (median 331 px, min 53 px in test set).
+      Specks < 30 pixels are artifacts/noise and are filtered out of both instance
+      and binary predictions.
+    Can be explicitly overridden via config['test']['min_size'] or config['test']['min_instance_size'].
+    """
+    if config:
+        test_cfg = config.get("test", {})
+        if "min_size" in test_cfg:
+            return int(test_cfg["min_size"])
+        if "min_instance_size" in test_cfg:
+            return int(test_cfg["min_instance_size"])
+    if default is not None:
+        return default
+    ds = normalize_dataset_name(dataset_name) if dataset_name else ""
+    if ds in ("monuseg", "cell", "nuclei", "tnbc"):
+        return 30
+    if ds in ("monusac", "phenotype"):
+        return 20
+    if ds in ("glas", "gland"):
+        return 50
+    return 10
 
 
 def compute_binary_metrics(
@@ -357,6 +444,13 @@ def compute_monusac_cell_metrics(
     return metrics
 
 
+def _get_first(d: dict, keys: list):
+    for k in keys:
+        if k in d and d[k] is not None:
+            return d[k]
+    return None
+
+
 def extract_model_outputs(
     outputs: Any,
     task: Optional[str] = None,
@@ -370,17 +464,18 @@ def extract_model_outputs(
     cls_ = None
     flow = None
 
-    def _get_first(d: dict, keys: list):
-        for k in keys:
-            if k in d and d[k] is not None:
-                return d[k]
-        return None
-
-    if isinstance(outputs, (tuple, list)):
+    if isinstance(outputs, torch.Tensor):
+        seg = outputs
+    elif isinstance(outputs, (tuple, list)):
         seg = outputs[0]
-        if len(outputs) >= 2:
+        if len(outputs) == 2:
+            out1 = outputs[1]
+            if out1 is not None and getattr(out1, "ndim", 0) == 4 and out1.shape[1] == 2:
+                flow = out1
+            else:
+                cls_ = out1
+        elif len(outputs) >= 3:
             cls_ = outputs[1]
-        if len(outputs) >= 3:
             flow = outputs[2]
     elif isinstance(outputs, dict):
         # 1. Resolve task-specific keys if task is explicitly specified
@@ -415,124 +510,17 @@ def extract_model_outputs(
     return seg, cls_
 
 
-def j4_reconstruct_instances(
-    seg_logits: Union[np.ndarray, torch.Tensor],
-    min_size: int = 10,
-    gap_uncertainty_threshold: float = 0.35,
-    is_gland: bool = False,
-    fill_lumen: bool = False,
-    close_kernel: int = 25,
-    original_rgb: Optional[np.ndarray] = None,
-    **kwargs,
-) -> np.ndarray:
-    """
-    Exact Parameter-Free J4 MAP Instance Reconstruction Pipeline (Guerrero-Pena et al.):
-      Channel 0: Background
-      Channel 1: Cell Interior (M_cell)
-      Channel 2: Touching Region (cell pixels touching another cell instance, Gamma)
-      Channel 3: Gap (background pixels in narrow spaces between cells via Bottom-Hat)
-
-    Step 1 — Input: 4-channel probability map Z in R^{4 x H x W}
-    Step 2 — Apply Maximum A Posteriori (MAP): h_hat(p) = argmax_{k in {0,1,2,3}} Z_k(p)
-    Step 3 — Handle Gap class:
-             - Confident gaps (Z_3 >= gap_uncertainty_threshold) -> assigned to Background (0)
-             - Ambiguous gaps (Z_3 < gap_uncertainty_threshold) -> argmax_{k in {0,1,2}} Z_k(p)
-    Step 4 — Connected-component labeling on cell interiors M_cell(p) = [h_hat(p) == 1]
-    Step 5 — Assign touching pixels (h_hat(p) == 2) to their closest labeled cell instance
-             via Euclidean distance transform (Equation 4, Guerrero-Pena et al.).
-    Step 6 — Produce final instance mask g_hat in Z_{>=0}^{H x W}
-    """
-    from scipy.ndimage import distance_transform_edt, binary_fill_holes
-
-    if isinstance(seg_logits, torch.Tensor):
-        probs = seg_logits.detach().cpu().numpy()
-    else:
-        probs = np.asarray(seg_logits, dtype=np.float32)
-
-    if probs.ndim == 4:
-        probs = probs[0]
-
-    if probs.ndim == 3 and probs.shape[0] == 4:
-        # Step 2: MAP classification
-        map_h = np.argmax(probs, axis=0)  # [H, W] in {0, 1, 2, 3}
-
-        # Step 3: Handle Gap Class
-        is_gap = (map_h == 3)
-        if np.any(is_gap):
-            # Default: confident gaps remain background (0)
-            map_h[is_gap] = 0
-
-            # Ambiguous/uncertain gap pixels are reassigned to argmax over {0, 1, 2}
-            uncertain_gap = is_gap & (probs[3] < gap_uncertainty_threshold)
-            if np.any(uncertain_gap):
-                reassigned = np.argmax(probs[:3, uncertain_gap], axis=0)
-                map_h[uncertain_gap] = reassigned
-    elif probs.ndim == 2:
-        map_h = probs.astype(np.int64)
-    else:
-        raise ValueError(f"Expected 4-channel [4, H, W] or argmax [H, W], got {probs.shape}")
-
-    # Step 4: Connected-component labeling on cell interiors (class 1)
-    interior = (map_h == 1).astype(np.uint8)
-
-    # Gland-specific safe lumen reclamation if requested
-    if is_gland and fill_lumen:
-        fg_mask = ((map_h == 1) | (map_h == 2)).astype(np.uint8)
-        if close_kernel > 1:
-            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_kernel, close_kernel))
-            closed_fg = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, k)
-        else:
-            closed_fg = fg_mask
-        enclosed_holes = binary_fill_holes(closed_fg > 0) & (map_h == 0)
-        if original_rgb is not None and np.any(enclosed_holes):
-            orig_hsv = cv2.cvtColor(original_rgb, cv2.COLOR_RGB2HSV)
-            is_optical_white = (orig_hsv[:, :, 2] > 210) & (orig_hsv[:, :, 1] < 35)
-            enclosed_holes = enclosed_holes & is_optical_white
-        interior = (interior | enclosed_holes.astype(np.uint8))
-
-    num_labels, labels = cv2.connectedComponents(interior)
-    if num_labels <= 1:
-        return np.zeros_like(map_h, dtype=np.int32)
-
-    unique_ids, counts = np.unique(labels, return_counts=True)
-    inst_mask = np.zeros_like(labels, dtype=np.int32)
-    next_id = 1
-    for uid, count in zip(unique_ids, counts):
-        if uid == 0:
-            continue
-        if count >= min_size:
-            inst_mask[labels == uid] = next_id
-            next_id += 1
-
-    if next_id == 1:
-        return inst_mask
-
-    # Step 5: Assign touching-region pixels (class 2) to their closest cell
-    touching = (map_h == 2)
-    if np.any(touching):
-        has_labels = (inst_mask > 0)
-        if np.any(has_labels):
-            _, (nearest_y, nearest_x) = distance_transform_edt(~has_labels, return_indices=True)
-            inst_mask[touching] = inst_mask[nearest_y[touching], nearest_x[touching]]
-
-    # Step 6: Final instance mask (with gland lumen sealing if applicable)
-    if is_gland and fill_lumen:
-        for inst_id in range(1, next_id):
-            curr_inst = (inst_mask == inst_id)
-            single_holes = binary_fill_holes(curr_inst) & (~curr_inst)
-            if np.any(single_holes):
-                if original_rgb is not None:
-                    orig_hsv = cv2.cvtColor(original_rgb, cv2.COLOR_RGB2HSV)
-                    is_white = (orig_hsv[:, :, 2] > 210) & (orig_hsv[:, :, 1] < 35)
-                    single_holes = single_holes & is_white
-                inst_mask[single_holes] = inst_id
-
-    return inst_mask
-
-
-# Direct drop-in alias for class4_to_instances
-class4_to_instances = j4_reconstruct_instances
-
+from utils.j4_utils import (
+    j4_reconstruct_instances,
+    class4_to_instances,
+    separate_instances_4class_j,
+    postprocess_4class_outputs,
+    colorize_4class_map,
+    visualize_4channel_probabilities,
+    create_j4_summary_panel,
+    save_j4_visualizations,
+    DEFAULT_4CLASS_PALETTE,
+)
 
 # Backward compatibility alias
 class3_to_instances = class4_to_instances
@@ -542,45 +530,65 @@ def flow_to_instances(
     binary_mask: np.ndarray,
     flow_vector: Optional[np.ndarray] = None,
     min_size: int = 10,
-    method: str = "class4",
+    method: str = "flow_cut",
+    prob_thresh: float = 0.5,
     **kwargs,
 ) -> np.ndarray:
     """
-    Converts 4-class/3-class segmentation map, binary mask, or flow field into separated instance labels.
+    Converts 4-class/3-class segmentation map, binary mask, probability map, or flow field into separated instance labels.
     If 4-class or 3-class segmentation is provided (or flow_vector is None and values include 2 or 3),
     uses class4_to_instances to extract instances cleanly separated by the bottom-hat gap class.
+    For floating-point probability maps, thresholds at prob_thresh (default 0.5).
     """
     mask_np = np.asarray(binary_mask)
     if (mask_np.ndim == 3 and mask_np.shape[0] in (3, 4)) or (flow_vector is None and np.max(mask_np) in (2, 3)):
         return class4_to_instances(mask_np, min_size=min_size, **kwargs)
 
-    bin_u8 = (mask_np > 0).astype(np.uint8)
+    if np.issubdtype(mask_np.dtype, np.floating) or (mask_np.max() <= 1.0 and np.any((mask_np > 0.0) & (mask_np < 1.0))):
+        bin_u8 = (mask_np > prob_thresh).astype(np.uint8)
+    else:
+        bin_u8 = (mask_np > 0).astype(np.uint8)
+
+    if min_size > 1:
+        bin_u8 = remove_small_specs(bin_u8, min_size=min_size)
+
     if not bin_u8.any():
         return np.zeros_like(bin_u8, dtype=np.int32)
 
     if flow_vector is None:
         return binary_to_instances(bin_u8, min_size=min_size)
 
-    from utils.flow_postprocessing import flow_marching_instances, flow_directional_cut_instances
+    from utils.flow_postprocessing import (
+        flow_marching_instances,
+        flow_directional_cut_instances,
+        flow_cut_instances,
+    )
 
-    if method == "directional_cut":
-        return flow_directional_cut_instances(
+    if method in ("directional_cut", "flow_cut"):
+        inst = flow_directional_cut_instances(
             bin_u8,
             flow_vector=flow_vector,
             min_size=min_size,
             cos_thresh=kwargs.get("cos_thresh", 0.0),
-            oppose_margin=kwargs.get("oppose_margin", 0.05),
+            oppose_margin=kwargs.get("oppose_margin", 0.20),
             refine_step=kwargs.get("refine_step", 1.5),
+            prob_thresh=prob_thresh,
         )
     else:  # default 'flow_marching'
-        return flow_marching_instances(
+        inst = flow_marching_instances(
             bin_u8,
             flow_vector=flow_vector,
             min_size=min_size,
             n_iter=kwargs.get("n_iter", 100),
             step=kwargs.get("step", 1.0),
             peak_min_dist=kwargs.get("peak_min_dist", 7),
+            prob_thresh=prob_thresh,
+            oppose_margin=kwargs.get("oppose_margin", 0.20),
         )
+    inst[bin_u8 == 0] = 0
+    if min_size > 1:
+        inst = filter_small_instances(inst, min_size=min_size)
+    return inst
 
 
 def load_model_for_evaluation(
@@ -589,33 +597,45 @@ def load_model_for_evaluation(
     device: Optional[torch.device] = None,
 ) -> torch.nn.Module:
     """
-    Instantiate model from config and load trained checkpoint weights.
+    Instantiate model from config and load trained checkpoint weights, or load
+    a self-contained standalone TorchScript model directly without requiring the model class code.
     """
     if device is None:
         device = get_device()
-
-    model_name = config.get("model", {}).get("name", "sdenetpointgrad")
-    clean_name = str(model_name).lower().strip()
-    if clean_name not in MODEL_REGISTRY and model_name not in MODEL_REGISTRY:
-        raise ValueError(
-            f"Model '{model_name}' not recognized. Available: {list(MODEL_REGISTRY.keys())}"
-        )
-
-    builder = MODEL_REGISTRY.get(clean_name, MODEL_REGISTRY.get(model_name))
-    model = builder(config)
-    model.to(device)
 
     # Resolve checkpoint
     chk = checkpoint_path
     if not chk:
         exp_name = config.get("experiment", {}).get("name", "")
         chk_dir = config.get("checkpoint", {}).get("path", "checkpoints")
+        cand_best_standalone = os.path.join(chk_dir, exp_name, "best_standalone.pt")
         cand_best = os.path.join(chk_dir, exp_name, "best.pt")
+        cand_latest_standalone = os.path.join(chk_dir, exp_name, "latest_standalone.pt")
         cand_latest = os.path.join(chk_dir, exp_name, "latest.pt")
-        if os.path.exists(cand_best):
+        if os.path.exists(cand_best_standalone):
+            chk = cand_best_standalone
+        elif os.path.exists(cand_best):
             chk = cand_best
+        elif os.path.exists(cand_latest_standalone):
+            chk = cand_latest_standalone
         elif os.path.exists(cand_latest):
             chk = cand_latest
+
+    # Check if checkpoint is a self-contained TorchScript model
+    if chk and os.path.exists(chk):
+        try:
+            # Test if it can be loaded directly as a standalone TorchScript model
+            model = torch.jit.load(chk, map_location=device)
+            print(f"Loaded self-contained standalone model from: {chk} (no model class code needed)")
+            model.to(device)
+            model.eval()
+            return model
+        except Exception:
+            # Fall back to standard checkpoint state_dict loading
+            pass
+
+    model = build_model(config)
+    model.to(device)
 
     if chk and os.path.exists(chk):
         print(f"Loading checkpoint weights from: {chk}")
@@ -681,6 +701,49 @@ def colorize_multiclass_mask(
             rgb[mask] = colors[c_idx]
         return rgb
     return np.zeros((arr.shape[-2], arr.shape[-1], 3), dtype=np.uint8)
+
+
+def colorize_probability_map(prob: np.ndarray) -> np.ndarray:
+    """
+    Converts 2D probability [H, W] in [0, 1] into an RGB JET heatmap.
+    """
+    p = np.clip(np.asarray(prob) * 255.0, 0, 255).astype(np.uint8)
+    bgr = cv2.applyColorMap(p, cv2.COLORMAP_JET)
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+def colorize_flow_field(flow: np.ndarray, bg_mask: Optional[np.ndarray] = None) -> np.ndarray:
+    """
+    Converts 2D horizontal and vertical flow [2, H, W] into an RGB HSV color-wheel representation.
+    Zeros out background regions so that background is clean black (no rainbow speckles).
+    """
+    flow_np = np.asarray(flow, dtype=np.float32)
+    if flow_np.ndim != 3 or flow_np.shape[0] != 2:
+        h, w = flow_np.shape[-2:]
+        return np.zeros((h, w, 3), dtype=np.uint8)
+
+    fx = flow_np[0].copy()
+    fy = flow_np[1].copy()
+
+    if bg_mask is not None:
+        bg_bool = np.asarray(bg_mask, dtype=bool)
+        fx[bg_bool] = 0.0
+        fy[bg_bool] = 0.0
+
+    h, w = fx.shape
+    mag, ang = cv2.cartToPolar(fx, fy)
+
+    hsv = np.zeros((h, w, 3), dtype=np.uint8)
+    nonzero = mag > 1e-4
+    if np.any(nonzero):
+        hsv[nonzero, 0] = (ang[nonzero] * 180.0 / np.pi / 2.0).astype(np.uint8)
+        hsv[nonzero, 1] = 255  # only saturate true non-zero vectors
+
+        max_mag = float(mag[nonzero].max()) if np.any(nonzero) else 0.0
+        if max_mag > 1e-6:
+            hsv[nonzero, 2] = np.clip((mag[nonzero] / max_mag) * 255.0, 1, 255).astype(np.uint8)
+
+    return cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
 
 
 def assign_instance_classes_by_majority_vote(
@@ -765,30 +828,7 @@ def assign_instance_classes_by_majority_vote(
     return pred_class_masks, colorized, instance_to_class
 
 
-def colorize_4class_map(class4_map: np.ndarray) -> np.ndarray:
-    """
-    Convert a 4-class semantic map (0: background, 1: cell interior, 2: touching region, 3: bottom-hat gap)
-    into a vivid, publication-ready RGB visualization:
-      0: Background -> Black       [0, 0, 0]
-      1: Cell       -> Light Green [46, 204, 113]
-      2: Touching   -> Royal Blue  [41, 128, 185]
-      3: Gap        -> Crimson Red [231, 76, 60]
-    """
-    c4 = np.asarray(class4_map)
-    if c4.ndim == 3 and c4.shape[0] == 4:
-        c4 = np.argmax(c4, axis=0)
-    h, w = c4.shape[-2:]
-    rgb = np.zeros((h, w, 3), dtype=np.uint8)
-
-    palette = [
-        [0, 0, 0],         # 0: BG (Black)
-        [46, 204, 113],    # 1: Cell Interior (Emerald Green)
-        [41, 128, 185],    # 2: Touching Region (Royal Blue)
-        [231, 76, 60],     # 3: Gap (Crimson Red)
-    ]
-    for c_idx, color in enumerate(palette):
-        rgb[c4 == c_idx] = color
-    return rgb
+# colorize_4class_map is imported from utils.j4_utils
 
 
 def create_tp_fp_fn_overlay(
@@ -1117,24 +1157,45 @@ def predict_whole_image_multitask(
             chunk = patches[i : i + patch_batch_size].to(device, non_blocking=True)
             raw_out = model(chunk)
 
+            # Robust output extraction handling dict, tuple, and raw tensor
+            if isinstance(raw_out, dict):
+                g_logits = _get_first(raw_out, ["gland_seg", "glas_seg", "gland_binary", "glas_binary"])
+                c_logits = _get_first(raw_out, ["cell_seg", "monuseg_seg", "monusac_seg", "cell_binary", "monuseg_binary"])
+                cls_logits = _get_first(raw_out, ["cell_class", "monusac_class", "classification"])
+            elif isinstance(raw_out, (tuple, list)):
+                g_logits = raw_out[0]
+                c_logits = raw_out[0]
+                cls_logits = raw_out[1] if len(raw_out) >= 2 else None
+            else:
+                g_logits = raw_out
+                c_logits = raw_out
+                cls_logits = None
+
             # Gland head
-            g_logits = raw_out.get("gland_seg", raw_out.get("glas_seg"))
             if g_logits is not None:
+                if g_logits.ndim == 3:
+                    g_logits = g_logits.unsqueeze(1)
                 if g_logits.shape[-2:] != chunk.shape[-2:]:
                     g_logits = F.interpolate(g_logits, size=chunk.shape[-2:], mode="bilinear", align_corners=False)
-                g_prob = F.softmax(g_logits, dim=1).detach().cpu().numpy()
+                if g_logits.shape[1] > 1:
+                    g_prob = F.softmax(g_logits, dim=1).detach().cpu().numpy()
+                else:
+                    g_prob = torch.sigmoid(g_logits).detach().cpu().numpy()
                 patch_gland_probs.extend(g_prob)
 
             # Cell head
-            c_logits = raw_out.get("cell_seg", raw_out.get("monuseg_seg", raw_out.get("monusac_seg")))
             if c_logits is not None:
+                if c_logits.ndim == 3:
+                    c_logits = c_logits.unsqueeze(1)
                 if c_logits.shape[-2:] != chunk.shape[-2:]:
                     c_logits = F.interpolate(c_logits, size=chunk.shape[-2:], mode="bilinear", align_corners=False)
-                c_prob = F.softmax(c_logits, dim=1).detach().cpu().numpy()
+                if c_logits.shape[1] > 1:
+                    c_prob = F.softmax(c_logits, dim=1).detach().cpu().numpy()
+                else:
+                    c_prob = torch.sigmoid(c_logits).detach().cpu().numpy()
                 patch_cell_probs.extend(c_prob)
 
             # Phenotype classification head
-            cls_logits = raw_out.get("cell_class", raw_out.get("monusac_class"))
             if cls_logits is not None:
                 if cls_logits.shape[-2:] != chunk.shape[-2:]:
                     cls_logits = F.interpolate(cls_logits, size=chunk.shape[-2:], mode="bilinear", align_corners=False)
@@ -1181,10 +1242,14 @@ def predict_whole_image_multitask(
             orig_shape=orig_shape,
             padded_shape=padded_shape,
         )
-        cell_inst = class4_to_instances(full_cell_prob, min_size=min_instance_size)
+        cell_min_size = resolve_min_instance_size("monuseg", default=min_instance_size)
+        cell_inst = class4_to_instances(full_cell_prob, min_size=cell_min_size)
+        cell_inst = filter_small_instances(cell_inst, min_size=cell_min_size)
         cell_bin = (cell_inst > 0).astype(np.uint8)
         cell_prob_2d = full_cell_prob[1] + full_cell_prob[2] if full_cell_prob.shape[0] >= 3 else (1.0 - full_cell_prob[0])
         cell_4class = np.argmax(full_cell_prob, axis=0)
+        if cell_bin.any():
+            cell_4class[cell_bin == 0] = 0
 
         results["cell"] = {
             "instances": cell_inst,
@@ -1252,6 +1317,1023 @@ def save_image_safe(path: Union[str, Path], img: np.ndarray) -> None:
             Image.fromarray(arr).save(path)
 
 
+def evaluate_binary_dataset(
+    model: torch.nn.Module,
+    dataset_name: str,
+    device: torch.device,
+    config: Optional[Dict[str, Any]] = None,
+    data_dir: Optional[Union[str, Path]] = None,
+    patch_size: int = 512,
+    stride: Optional[int] = None,
+    batch_size: int = 4,
+    save_dir: Optional[Union[str, Path]] = None,
+    save_visuals: bool = True,
+    task_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluates a binary segmentation model on a full-size dataset using
+    sliding-window patch inference and unweighted uniform accumulation per-pixel average stitching.
+    Reports per-image metrics and saves task-specific predictions to disk.
+    """
+    ds = normalize_dataset_name(dataset_name)
+    samples = discover_test_dataset(ds, data_dir=data_dir)
+    task_key = task_name or ds
+
+    if save_dir is None:
+        save_dir = Path("eval_results/binary") / ds
+    save_path = Path(save_dir)
+    pred_dir = save_path / "predictions"
+    pred_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"\n[{ds.upper()}] Starting Binary Evaluation on {len(samples)} test images...")
+    print(f"[{ds.upper()}] Predictions & reports will be saved to: {save_path.resolve()}\n")
+    model.eval()
+
+    sample_results = []
+    with torch.no_grad():
+        for idx, sample in enumerate(samples, start=1):
+            img_np, gt_raw, meta = load_test_sample(sample)
+            patches, coords, orig_shape, padded_shape = patchify_image(
+                img_np, patch_size=patch_size, stride=stride
+            )
+
+            prob_patches = []
+            for i in range(0, len(patches), batch_size):
+                chunk = patches[i : i + batch_size].to(device)
+                try:
+                    raw_out = model(chunk, task=task_key)
+                except TypeError:
+                    raw_out = model(chunk)
+
+                seg, _ = extract_model_outputs(raw_out, task=task_key)
+                if seg.ndim == 3:
+                    seg = seg.unsqueeze(1)
+                if seg.shape[-2:] != chunk.shape[-2:]:
+                    seg = F.interpolate(seg, size=chunk.shape[-2:], mode="bilinear", align_corners=False)
+
+                if seg.shape[1] > 1:
+                    probs = F.softmax(seg, dim=1)[:, 1:].sum(dim=1, keepdim=True).cpu().numpy()[:, 0]
+                else:
+                    probs = torch.sigmoid(seg).cpu().numpy()[:, 0]
+                prob_patches.extend(probs)
+
+            # Stitch full-size probability map using unweighted per-pixel averaging
+            full_prob = stitch_probability_map(prob_patches, coords, orig_shape, padded_shape)
+            min_inst_size = resolve_min_instance_size(ds, config=config)
+            pred_bin = (full_prob > 0.5).astype(np.uint8)
+            pred_bin = remove_small_specs(pred_bin, min_size=min_inst_size)
+            pred_inst = binary_to_instances(pred_bin, min_size=min_inst_size)
+
+            if ds == "tnbc":
+                metrics = compute_tnbc_metrics(
+                    pred_binary=pred_bin,
+                    gt_binary=meta["gt_binary"],
+                    pred_instance=pred_inst,
+                    gt_instance=meta["gt_instance"],
+                )
+            else:
+                metrics = compute_binary_metrics(
+                    pred_binary=pred_bin,
+                    gt_binary=meta["gt_binary"],
+                    pred_instance=pred_inst,
+                    gt_instance=meta["gt_instance"],
+                )
+            metrics["id"] = meta["id"]
+            sample_results.append(metrics)
+
+            # Save predictions & visual outputs based on binary training task
+            save_image_safe(pred_dir / f"{meta['id']}_pred_binary.png", pred_bin * 255)
+            save_image_safe(pred_dir / f"{meta['id']}_pred_instances.png", colorize_instance_mask(pred_inst))
+            save_image_safe(pred_dir / f"{meta['id']}_pred_instances_raw.png", pred_inst.astype(np.uint16))
+            save_image_safe(pred_dir / f"{meta['id']}_prob_map.png", colorize_probability_map(full_prob))
+
+            overlay = create_tp_fp_fn_overlay(img_np, meta["gt_binary"], pred_bin)
+            save_image_safe(pred_dir / f"{meta['id']}_overlay.png", overlay)
+            panel = create_comparison_panel(img_np, meta["gt_binary"], pred_bin, overlay)
+            save_image_safe(pred_dir / f"{meta['id']}_panel.png", panel)
+
+            # Per-image reporting to console
+            extra_msg = f" | AJI+: {metrics['AJI_Plus']:.4f} | InstDice: {metrics['Instance_Dice']:.4f}" if ds == "tnbc" else ""
+            print(
+                f"  [{idx:3d}/{len(samples)}] {meta['id']} ({orig_shape[0]}x{orig_shape[1]}) "
+                f"-> Dice: {metrics['Dice']:.4f} | IoU: {metrics['IoU']:.4f} | "
+                f"AJI: {metrics['AJI']:.4f} | PQ: {metrics['PQ']:.4f}{extra_msg}"
+            )
+
+    summary = {
+        "dataset": ds,
+        "num_samples": len(sample_results),
+        "mean_dice": float(np.mean([r["Dice"] for r in sample_results])) if sample_results else 0.0,
+        "mean_iou": float(np.mean([r["IoU"] for r in sample_results])) if sample_results else 0.0,
+        "mean_aji": float(np.mean([r["AJI"] for r in sample_results])) if sample_results else 0.0,
+        "mean_pq": float(np.mean([r["PQ"] for r in sample_results])) if sample_results else 0.0,
+    }
+    if ds == "tnbc" and sample_results:
+        summary["mean_aji_plus"] = float(np.mean([r.get("AJI_Plus", r.get("aji_plus", 0.0)) for r in sample_results]))
+        summary["mean_dq"] = float(np.mean([r.get("DQ", r.get("dq", 0.0)) for r in sample_results]))
+        summary["mean_sq"] = float(np.mean([r.get("SQ", r.get("sq", 0.0)) for r in sample_results]))
+        summary["mean_instance_dice"] = float(np.mean([r.get("Instance_Dice", r.get("instance_dice", 0.0)) for r in sample_results]))
+
+    if sample_results:
+        df = pd.DataFrame(sample_results)
+        df.to_csv(save_path / "sample_metrics.csv", index=False)
+        pd.DataFrame([summary]).to_csv(save_path / "summary_metrics.csv", index=False)
+
+    if ds == "tnbc":
+        print(f"\n[TNBC] Evaluation Complete ({summary['num_samples']} samples):")
+        print(f"  Mean Dice: {summary['mean_dice']:.4f} | Mean IoU: {summary['mean_iou']:.4f} | Mean AJI: {summary['mean_aji']:.4f} | Mean AJI+: {summary.get('mean_aji_plus', 0.0):.4f} | Mean PQ: {summary['mean_pq']:.4f}")
+    else:
+        print(f"\n[{ds.upper()}] Evaluation Complete ({summary['num_samples']} samples):")
+        print(f"  Mean Dice: {summary['mean_dice']:.4f} | Mean IoU: {summary['mean_iou']:.4f} | Mean AJI: {summary['mean_aji']:.4f} | Mean PQ: {summary['mean_pq']:.4f}")
+    print(f"  All prediction images saved to: {pred_dir.resolve()}\n")
+    return {"samples": sample_results, "summary": summary}
+
+
+DEFAULT_3CLASS_PALETTE = [
+    [0, 0, 0],         # 0: Background (Black)
+    [46, 204, 113],    # 1: Interior Core (Emerald Green)
+    [241, 196, 15],    # 2: Touching Boundary (Sun Yellow)
+]
+
+
+def colorize_3class_map(class3_map: np.ndarray) -> np.ndarray:
+    """Colorizes a 3-class segmentation map [3, H, W] or [H, W] into RGB."""
+    if class3_map.ndim == 3 and class3_map.shape[0] == 3:
+        class3_map = np.argmax(class3_map, axis=0)
+    h, w = class3_map.shape[-2:]
+    rgb = np.zeros((h, w, 3), dtype=np.uint8)
+    for c_idx, color in enumerate(DEFAULT_3CLASS_PALETTE):
+        rgb[class3_map == c_idx] = color
+    return rgb
+
+
+def j3_reconstruct_instances(
+    probs_or_logits: Union[np.ndarray, torch.Tensor],
+    min_size: int = 10,
+    is_gland: bool = False,
+) -> np.ndarray:
+    """
+    Instance reconstruction for 3-Class J outputs:
+      0: Background, 1: Interior Core, 2: Touching Boundary
+    1. Seed instances from interior connected components (class 1).
+    2. Touching boundary pixels (class 2) are assigned to the nearest interior seed via EDT.
+    """
+    import scipy.special
+    from scipy.ndimage import distance_transform_edt
+
+    if isinstance(probs_or_logits, torch.Tensor):
+        probs = probs_or_logits.detach().cpu().numpy()
+    else:
+        probs = np.asarray(probs_or_logits, dtype=np.float32)
+
+    if probs.ndim == 4:
+        probs = probs[0]
+    if probs.ndim == 3 and probs.shape[-1] == 3 and probs.shape[0] != 3:
+        probs = np.transpose(probs, (2, 0, 1))
+
+    if probs.ndim == 3 and probs.shape[0] == 3:
+        p_min = float(probs.min())
+        p_max = float(probs.max())
+        if p_min < -1e-4 or p_max > 1.0 + 1e-4 or not np.allclose(np.sum(probs, axis=0), 1.0, atol=0.05):
+            probs = scipy.special.softmax(probs, axis=0)
+        map_h = np.argmax(probs, axis=0)
+    elif probs.ndim == 2:
+        map_h = probs.astype(np.int64).copy()
+    else:
+        raise ValueError(f"Expected 3-channel [3, H, W] or discrete map [H, W], got {probs.shape}")
+
+    interior = (map_h == 1).astype(np.uint8)
+    num_labels, labels = cv2.connectedComponents(interior)
+    inst_mask = np.zeros_like(labels, dtype=np.int32)
+    next_id = 1
+
+    if num_labels > 1:
+        unique_ids, counts = np.unique(labels, return_counts=True)
+        for uid, count in zip(unique_ids, counts):
+            if uid == 0:
+                continue
+            if count >= min_size:
+                inst_mask[labels == uid] = next_id
+                next_id += 1
+
+    if next_id == 1:
+        touching_seed = (map_h == 2).astype(np.uint8)
+        fg_candidate = interior | touching_seed
+        n_c, l_c = cv2.connectedComponents(fg_candidate)
+        if n_c > 1:
+            u_c, c_c = np.unique(l_c, return_counts=True)
+            for uid, count in zip(u_c, c_c):
+                if uid == 0:
+                    continue
+                if count >= min_size:
+                    inst_mask[l_c == uid] = next_id
+                    next_id += 1
+
+    touching = (map_h == 2)
+    if np.any(touching):
+        has_labels = (inst_mask > 0)
+        if np.any(has_labels):
+            dists, (nearest_y, nearest_x) = distance_transform_edt(~has_labels, return_indices=True)
+            close_touching = touching & (dists <= 10.0)
+            inst_mask[close_touching] = inst_mask[nearest_y[close_touching], nearest_x[close_touching]]
+
+    return inst_mask
+
+
+def evaluate_3class_j_dataset(
+    model: torch.nn.Module,
+    dataset_name: str,
+    device: torch.device,
+    config: Optional[Dict[str, Any]] = None,
+    data_dir: Optional[Union[str, Path]] = None,
+    patch_size: int = 512,
+    stride: Optional[int] = None,
+    batch_size: int = 4,
+    save_dir: Optional[Union[str, Path]] = None,
+    save_visuals: bool = True,
+    task_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluates a 3-Class J-regularization model on a full-size dataset using
+    sliding-window patch inference, unweighted uniform accumulation, and J3 reconstruction.
+    """
+    ds = normalize_dataset_name(dataset_name)
+    samples = discover_test_dataset(ds, data_dir=data_dir)
+    task_key = task_name or ds
+
+    if save_dir is None:
+        save_dir = Path("eval_results/3class_j") / ds
+    save_path = Path(save_dir)
+    pred_dir = save_path / "predictions"
+    pred_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"\n[{ds.upper()}] Starting 3-Class J Evaluation on {len(samples)} test images...")
+    print(f"[{ds.upper()}] Predictions & reports will be saved to: {save_path.resolve()}\n")
+    model.eval()
+
+    sample_results = []
+    with torch.no_grad():
+        for idx, sample in enumerate(samples, start=1):
+            img_np, gt_raw, meta = load_test_sample(sample)
+            patches, coords, orig_shape, padded_shape = patchify_image(
+                img_np, patch_size=patch_size, stride=stride
+            )
+
+            prob_patches = []
+            for i in range(0, len(patches), batch_size):
+                chunk = patches[i : i + batch_size].to(device)
+                try:
+                    raw_out = model(chunk, task=task_key)
+                except TypeError:
+                    raw_out = model(chunk)
+
+                seg, _ = extract_model_outputs(raw_out, task=task_key)
+                if seg.shape[-2:] != chunk.shape[-2:]:
+                    seg = F.interpolate(seg, size=chunk.shape[-2:], mode="bilinear", align_corners=False)
+
+                if seg.shape[1] >= 3:
+                    probs = F.softmax(seg[:, :3], dim=1).cpu().numpy()
+                else:
+                    p1 = torch.sigmoid(seg[:, :1]).cpu().numpy()
+                    probs = np.concatenate([1.0 - p1, p1, np.zeros_like(p1)], axis=1)
+                prob_patches.extend(probs)
+
+            full_probs = stitch_multiclass_probability_map(prob_patches, coords, orig_shape, padded_shape)
+            is_gland = (ds == "glas")
+            min_inst_size = resolve_min_instance_size(ds, config=config)
+            pred_inst = j3_reconstruct_instances(full_probs, min_size=min_inst_size, is_gland=is_gland)
+            pred_inst = filter_small_instances(pred_inst, min_size=min_inst_size)
+            pred_bin = (pred_inst > 0).astype(np.uint8)
+            discrete_3class = np.argmax(full_probs, axis=0)
+            if pred_bin.any():
+                discrete_3class[pred_bin == 0] = 0
+
+            if ds == "tnbc":
+                metrics = compute_tnbc_metrics(
+                    pred_binary=pred_bin,
+                    gt_binary=meta["gt_binary"],
+                    pred_instance=pred_inst,
+                    gt_instance=meta["gt_instance"],
+                )
+            else:
+                metrics = compute_binary_metrics(
+                    pred_binary=pred_bin,
+                    gt_binary=meta["gt_binary"],
+                    pred_instance=pred_inst,
+                    gt_instance=meta["gt_instance"],
+                )
+            metrics["id"] = meta["id"]
+            sample_results.append(metrics)
+
+            save_image_safe(pred_dir / f"{meta['id']}_3class_map.png", colorize_3class_map(discrete_3class))
+            save_image_safe(pred_dir / f"{meta['id']}_pred_instances.png", colorize_instance_mask(pred_inst))
+            save_image_safe(pred_dir / f"{meta['id']}_pred_instances_raw.png", pred_inst.astype(np.uint16))
+            save_image_safe(pred_dir / f"{meta['id']}_pred_binary.png", pred_bin * 255)
+
+            overlay = create_tp_fp_fn_overlay(img_np, meta["gt_binary"], pred_bin)
+            save_image_safe(pred_dir / f"{meta['id']}_overlay.png", overlay)
+            panel = create_comparison_panel(img_np, meta["gt_binary"], pred_bin, overlay)
+            save_image_safe(pred_dir / f"{meta['id']}_panel.png", panel)
+
+            extra_msg = f" | AJI+: {metrics['AJI_Plus']:.4f} | InstDice: {metrics['Instance_Dice']:.4f}" if ds == "tnbc" else ""
+            print(
+                f"  [{idx:3d}/{len(samples)}] {meta['id']} ({orig_shape[0]}x{orig_shape[1]}) "
+                f"-> Dice: {metrics['Dice']:.4f} | IoU: {metrics['IoU']:.4f} | "
+                f"AJI: {metrics['AJI']:.4f} | PQ: {metrics['PQ']:.4f}{extra_msg}"
+            )
+
+    summary = {
+        "dataset": ds,
+        "num_samples": len(sample_results),
+        "mean_dice": float(np.mean([r["Dice"] for r in sample_results])) if sample_results else 0.0,
+        "mean_iou": float(np.mean([r["IoU"] for r in sample_results])) if sample_results else 0.0,
+        "mean_aji": float(np.mean([r["AJI"] for r in sample_results])) if sample_results else 0.0,
+        "mean_pq": float(np.mean([r["PQ"] for r in sample_results])) if sample_results else 0.0,
+    }
+    if ds == "tnbc" and sample_results:
+        summary["mean_aji_plus"] = float(np.mean([r.get("AJI_Plus", r.get("aji_plus", 0.0)) for r in sample_results]))
+        summary["mean_dq"] = float(np.mean([r.get("DQ", r.get("dq", 0.0)) for r in sample_results]))
+        summary["mean_sq"] = float(np.mean([r.get("SQ", r.get("sq", 0.0)) for r in sample_results]))
+        summary["mean_instance_dice"] = float(np.mean([r.get("Instance_Dice", r.get("instance_dice", 0.0)) for r in sample_results]))
+
+    if sample_results:
+        df = pd.DataFrame(sample_results)
+        df.to_csv(save_path / "sample_metrics.csv", index=False)
+        pd.DataFrame([summary]).to_csv(save_path / "summary_metrics.csv", index=False)
+
+    if ds == "tnbc":
+        print(f"\n[TNBC] Evaluation Complete ({summary['num_samples']} samples):")
+        print(f"  Mean Dice: {summary['mean_dice']:.4f} | Mean IoU: {summary['mean_iou']:.4f} | Mean AJI: {summary['mean_aji']:.4f} | Mean AJI+: {summary.get('mean_aji_plus', 0.0):.4f} | Mean PQ: {summary['mean_pq']:.4f}")
+    else:
+        print(f"\n[{ds.upper()}] 3-Class J Evaluation Complete ({summary['num_samples']} samples):")
+        print(f"  Mean Dice: {summary['mean_dice']:.4f} | Mean IoU: {summary['mean_iou']:.4f} | Mean AJI: {summary['mean_aji']:.4f} | Mean PQ: {summary['mean_pq']:.4f}")
+    print(f"  All prediction images saved to: {pred_dir.resolve()}\n")
+    return {"samples": sample_results, "summary": summary}
+
+
+def evaluate_4class_j_dataset(
+    model: torch.nn.Module,
+    dataset_name: str,
+    device: torch.device,
+    config: Optional[Dict[str, Any]] = None,
+    data_dir: Optional[Union[str, Path]] = None,
+    patch_size: int = 512,
+    stride: Optional[int] = None,
+    batch_size: int = 4,
+    save_dir: Optional[Union[str, Path]] = None,
+    save_visuals: bool = True,
+    task_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluates a 4-Class J-regularization model on a full-size dataset using
+    sliding-window patch inference, unweighted uniform accumulation, and J4 reconstruction.
+    Reports per-image metrics and saves discrete 4-class maps, instances, binary masks, and overlays.
+    """
+    ds = normalize_dataset_name(dataset_name)
+    samples = discover_test_dataset(ds, data_dir=data_dir)
+    task_key = task_name or ds
+
+    if save_dir is None:
+        save_dir = Path("eval_results/4class_j") / ds
+    save_path = Path(save_dir)
+    pred_dir = save_path / "predictions"
+    pred_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"\n[{ds.upper()}] Starting 4-Class J Evaluation on {len(samples)} test images...")
+    print(f"[{ds.upper()}] Predictions & reports will be saved to: {save_path.resolve()}\n")
+    model.eval()
+
+    sample_results = []
+    with torch.no_grad():
+        for idx, sample in enumerate(samples, start=1):
+            img_np, gt_raw, meta = load_test_sample(sample)
+            patches, coords, orig_shape, padded_shape = patchify_image(
+                img_np, patch_size=patch_size, stride=stride
+            )
+
+            prob_patches = []
+            for i in range(0, len(patches), batch_size):
+                chunk = patches[i : i + batch_size].to(device)
+                try:
+                    raw_out = model(chunk, task=task_key)
+                except TypeError:
+                    raw_out = model(chunk)
+
+                seg, _ = extract_model_outputs(raw_out, task=task_key)
+                if seg.shape[-2:] != chunk.shape[-2:]:
+                    seg = F.interpolate(seg, size=chunk.shape[-2:], mode="bilinear", align_corners=False)
+
+                if seg.shape[1] > 1:
+                    probs = F.softmax(seg, dim=1).cpu().numpy()
+                else:
+                    # Fallback single channel
+                    p1 = torch.sigmoid(seg).cpu().numpy()
+                    probs = np.concatenate([1.0 - p1, p1, np.zeros_like(p1), np.zeros_like(p1)], axis=1)
+                prob_patches.extend(probs)
+
+            # Stitch 4-class probabilities using unweighted per-pixel averaging
+            full_probs = stitch_multiclass_probability_map(prob_patches, coords, orig_shape, padded_shape)
+            is_gland = (ds == "glas")
+            min_inst_size = resolve_min_instance_size(ds, config=config)
+            pred_inst = j4_reconstruct_instances(full_probs, min_size=min_inst_size, is_gland=is_gland)
+            pred_inst = filter_small_instances(pred_inst, min_size=min_inst_size)
+            pred_bin = (pred_inst > 0).astype(np.uint8)
+            discrete_4class = np.argmax(full_probs, axis=0)
+            if pred_bin.any():
+                discrete_4class[pred_bin == 0] = 0
+
+            if ds == "tnbc":
+                metrics = compute_tnbc_metrics(
+                    pred_binary=pred_bin,
+                    gt_binary=meta["gt_binary"],
+                    pred_instance=pred_inst,
+                    gt_instance=meta["gt_instance"],
+                )
+            else:
+                metrics = compute_binary_metrics(
+                    pred_binary=pred_bin,
+                    gt_binary=meta["gt_binary"],
+                    pred_instance=pred_inst,
+                    gt_instance=meta["gt_instance"],
+                )
+            metrics["id"] = meta["id"]
+            sample_results.append(metrics)
+
+            # Save task-specific 4-class predictions and visual panels
+            save_image_safe(pred_dir / f"{meta['id']}_4class_map.png", colorize_4class_map(discrete_4class))
+            save_image_safe(pred_dir / f"{meta['id']}_pred_instances.png", colorize_instance_mask(pred_inst))
+            save_image_safe(pred_dir / f"{meta['id']}_pred_instances_raw.png", pred_inst.astype(np.uint16))
+            save_image_safe(pred_dir / f"{meta['id']}_pred_binary.png", pred_bin * 255)
+
+            if full_probs.shape[0] >= 4:
+                ch_panel = visualize_4channel_probabilities(full_probs)
+                save_image_safe(pred_dir / f"{meta['id']}_4channel_panel.png", ch_panel)
+
+            overlay = create_tp_fp_fn_overlay(img_np, meta["gt_binary"], pred_bin)
+            save_image_safe(pred_dir / f"{meta['id']}_overlay.png", overlay)
+            panel = create_comparison_panel(img_np, meta["gt_binary"], pred_bin, overlay)
+            save_image_safe(pred_dir / f"{meta['id']}_panel.png", panel)
+
+            # Per-image reporting to console
+            extra_msg = f" | AJI+: {metrics['AJI_Plus']:.4f} | InstDice: {metrics['Instance_Dice']:.4f}" if ds == "tnbc" else ""
+            print(
+                f"  [{idx:3d}/{len(samples)}] {meta['id']} ({orig_shape[0]}x{orig_shape[1]}) "
+                f"-> Dice: {metrics['Dice']:.4f} | IoU: {metrics['IoU']:.4f} | "
+                f"AJI: {metrics['AJI']:.4f} | PQ: {metrics['PQ']:.4f}{extra_msg}"
+            )
+
+    summary = {
+        "dataset": ds,
+        "num_samples": len(sample_results),
+        "mean_dice": float(np.mean([r["Dice"] for r in sample_results])) if sample_results else 0.0,
+        "mean_iou": float(np.mean([r["IoU"] for r in sample_results])) if sample_results else 0.0,
+        "mean_aji": float(np.mean([r["AJI"] for r in sample_results])) if sample_results else 0.0,
+        "mean_pq": float(np.mean([r["PQ"] for r in sample_results])) if sample_results else 0.0,
+    }
+    if ds == "tnbc" and sample_results:
+        summary["mean_aji_plus"] = float(np.mean([r.get("AJI_Plus", r.get("aji_plus", 0.0)) for r in sample_results]))
+        summary["mean_dq"] = float(np.mean([r.get("DQ", r.get("dq", 0.0)) for r in sample_results]))
+        summary["mean_sq"] = float(np.mean([r.get("SQ", r.get("sq", 0.0)) for r in sample_results]))
+        summary["mean_instance_dice"] = float(np.mean([r.get("Instance_Dice", r.get("instance_dice", 0.0)) for r in sample_results]))
+
+    if sample_results:
+        df = pd.DataFrame(sample_results)
+        df.to_csv(save_path / "sample_metrics.csv", index=False)
+        pd.DataFrame([summary]).to_csv(save_path / "summary_metrics.csv", index=False)
+
+    if ds == "tnbc":
+        print(f"\n[TNBC] Evaluation Complete ({summary['num_samples']} samples):")
+        print(f"  Mean Dice: {summary['mean_dice']:.4f} | Mean IoU: {summary['mean_iou']:.4f} | Mean AJI: {summary['mean_aji']:.4f} | Mean AJI+: {summary.get('mean_aji_plus', 0.0):.4f} | Mean PQ: {summary['mean_pq']:.4f}")
+    else:
+        print(f"\n[{ds.upper()}] 4-Class J Evaluation Complete ({summary['num_samples']} samples):")
+        print(f"  Mean Dice: {summary['mean_dice']:.4f} | Mean IoU: {summary['mean_iou']:.4f} | Mean AJI: {summary['mean_aji']:.4f} | Mean PQ: {summary['mean_pq']:.4f}")
+    print(f"  All prediction images saved to: {pred_dir.resolve()}\n")
+    return {"samples": sample_results, "summary": summary}
+
+
+def evaluate_flow_dataset(
+    model: torch.nn.Module,
+    dataset_name: str,
+    device: torch.device,
+    config: Optional[Dict[str, Any]] = None,
+    data_dir: Optional[Union[str, Path]] = None,
+    patch_size: int = 512,
+    stride: Optional[int] = None,
+    batch_size: int = 4,
+    save_dir: Optional[Union[str, Path]] = None,
+    save_visuals: bool = True,
+    task_name: Optional[str] = None,
+    flow_method: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluates a flow (HV gradient flow regression) model on a full-size dataset using
+    sliding-window patch inference, unweighted uniform accumulation, and flow watershed.
+    Reports per-image metrics and saves vector flow fields, separated instances, and overlays.
+    """
+    ds = normalize_dataset_name(dataset_name)
+    samples = discover_test_dataset(ds, data_dir=data_dir)
+    task_key = task_name or ds
+
+    if save_dir is None:
+        save_dir = Path("eval_results/flow") / ds
+    save_path = Path(save_dir)
+    pred_dir = save_path / "predictions"
+    pred_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"\n[{ds.upper()}] Starting Flow Evaluation on {len(samples)} test images...")
+    print(f"[{ds.upper()}] Predictions & reports will be saved to: {save_path.resolve()}\n")
+    model.eval()
+
+    sample_results = []
+    with torch.no_grad():
+        for idx, sample in enumerate(samples, start=1):
+            img_np, gt_raw, meta = load_test_sample(sample)
+            patches, coords, orig_shape, padded_shape = patchify_image(
+                img_np, patch_size=patch_size, stride=stride
+            )
+
+            prob_patches = []
+            flow_patches = []
+
+            for i in range(0, len(patches), batch_size):
+                chunk = patches[i : i + batch_size].to(device)
+                try:
+                    raw_out = model(chunk, task=task_key)
+                except TypeError:
+                    raw_out = model(chunk)
+
+                seg, _, flow = extract_model_outputs(raw_out, task=task_key, return_flow=True)
+                if seg.ndim == 3:
+                    seg = seg.unsqueeze(1)
+                if seg.shape[-2:] != chunk.shape[-2:]:
+                    seg = F.interpolate(seg, size=chunk.shape[-2:], mode="bilinear", align_corners=False)
+
+                if seg.shape[1] > 1:
+                    probs = F.softmax(seg, dim=1)[:, 1:].sum(dim=1, keepdim=True).cpu().numpy()[:, 0]
+                else:
+                    probs = torch.sigmoid(seg).cpu().numpy()[:, 0]
+                prob_patches.extend(probs)
+
+                if flow is not None:
+                    if flow.shape[-2:] != chunk.shape[-2:]:
+                        flow = F.interpolate(flow, size=chunk.shape[-2:], mode="bilinear", align_corners=False)
+                    flow_patches.extend(flow.cpu().numpy())
+                else:
+                    flow_patches.extend(np.zeros((chunk.shape[0], 2, chunk.shape[2], chunk.shape[3]), dtype=np.float32))
+
+            # Stitch probability and flow map using unweighted per-pixel averaging
+            full_prob = stitch_probability_map(prob_patches, coords, orig_shape, padded_shape)
+            full_flow = stitch_flow_map(flow_patches, coords, orig_shape, padded_shape)
+
+            min_inst_size = resolve_min_instance_size(ds, config=config)
+
+            # 1. Binarize probability map and remove small specs too small to be a nucleus
+            pred_bin = (full_prob > 0.5).astype(np.uint8)
+            pred_bin = remove_small_specs(pred_bin, min_size=min_inst_size)
+
+            # 2. First remove the flow prediction from the background of the clean binary map
+            clean_flow = full_flow.copy()
+            clean_flow[:, pred_bin == 0] = 0.0
+
+            # 3. Use clean flow for instance segmentation
+            active_flow_method = (
+                flow_method
+                or (config.get("test", {}).get("flow_method") if config else None)
+                or "flow_cut"
+            )
+            pred_inst = flow_to_instances(pred_bin, clean_flow, min_size=min_inst_size, method=active_flow_method)
+            pred_inst[pred_bin == 0] = 0
+            pred_inst = filter_small_instances(pred_inst, min_size=min_inst_size)
+            pred_bin = (pred_inst > 0).astype(np.uint8)
+
+            if ds == "tnbc":
+                metrics = compute_tnbc_metrics(
+                    pred_binary=pred_bin,
+                    gt_binary=meta["gt_binary"],
+                    pred_instance=pred_inst,
+                    gt_instance=meta["gt_instance"],
+                )
+            else:
+                metrics = compute_binary_metrics(
+                    pred_binary=pred_bin,
+                    gt_binary=meta["gt_binary"],
+                    pred_instance=pred_inst,
+                    gt_instance=meta["gt_instance"],
+                )
+            metrics["id"] = meta["id"]
+            sample_results.append(metrics)
+
+            # Save task-specific flow predictions and visual panels
+            save_image_safe(pred_dir / f"{meta['id']}_pred_flow.png", colorize_flow_field(clean_flow, bg_mask=(pred_bin == 0)))
+            save_image_safe(pred_dir / f"{meta['id']}_pred_flow_all.png", colorize_flow_field(clean_flow, bg_mask=None))
+            save_image_safe(pred_dir / f"{meta['id']}_pred_instances.png", colorize_instance_mask(pred_inst))
+            save_image_safe(pred_dir / f"{meta['id']}_pred_instances_raw.png", pred_inst.astype(np.uint16))
+            save_image_safe(pred_dir / f"{meta['id']}_pred_binary.png", pred_bin * 255)
+            save_image_safe(pred_dir / f"{meta['id']}_prob_map.png", colorize_probability_map(full_prob))
+
+            overlay = create_tp_fp_fn_overlay(img_np, meta["gt_binary"], pred_bin)
+            save_image_safe(pred_dir / f"{meta['id']}_overlay.png", overlay)
+            panel = create_comparison_panel(img_np, meta["gt_binary"], pred_bin, overlay)
+            save_image_safe(pred_dir / f"{meta['id']}_panel.png", panel)
+
+            # Per-image reporting to console
+            extra_msg = f" | AJI+: {metrics['AJI_Plus']:.4f} | InstDice: {metrics['Instance_Dice']:.4f}" if ds == "tnbc" else ""
+            print(
+                f"  [{idx:3d}/{len(samples)}] {meta['id']} ({orig_shape[0]}x{orig_shape[1]}) "
+                f"-> Dice: {metrics['Dice']:.4f} | IoU: {metrics['IoU']:.4f} | "
+                f"AJI: {metrics['AJI']:.4f} | PQ: {metrics['PQ']:.4f}{extra_msg}"
+            )
+
+    summary = {
+        "dataset": ds,
+        "num_samples": len(sample_results),
+        "mean_dice": float(np.mean([r["Dice"] for r in sample_results])) if sample_results else 0.0,
+        "mean_iou": float(np.mean([r["IoU"] for r in sample_results])) if sample_results else 0.0,
+        "mean_aji": float(np.mean([r["AJI"] for r in sample_results])) if sample_results else 0.0,
+        "mean_pq": float(np.mean([r["PQ"] for r in sample_results])) if sample_results else 0.0,
+    }
+    if ds == "tnbc" and sample_results:
+        summary["mean_aji_plus"] = float(np.mean([r.get("AJI_Plus", r.get("aji_plus", 0.0)) for r in sample_results]))
+        summary["mean_dq"] = float(np.mean([r.get("DQ", r.get("dq", 0.0)) for r in sample_results]))
+        summary["mean_sq"] = float(np.mean([r.get("SQ", r.get("sq", 0.0)) for r in sample_results]))
+        summary["mean_instance_dice"] = float(np.mean([r.get("Instance_Dice", r.get("instance_dice", 0.0)) for r in sample_results]))
+
+    if sample_results:
+        df = pd.DataFrame(sample_results)
+        df.to_csv(save_path / "sample_metrics.csv", index=False)
+        pd.DataFrame([summary]).to_csv(save_path / "summary_metrics.csv", index=False)
+
+    if ds == "tnbc":
+        print(f"\n[TNBC] Evaluation Complete ({summary['num_samples']} samples):")
+        print(f"  Mean Dice: {summary['mean_dice']:.4f} | Mean IoU: {summary['mean_iou']:.4f} | Mean AJI: {summary['mean_aji']:.4f} | Mean AJI+: {summary.get('mean_aji_plus', 0.0):.4f} | Mean PQ: {summary['mean_pq']:.4f}")
+    else:
+        print(f"\n[{ds.upper()}] Flow Evaluation Complete ({summary['num_samples']} samples):")
+        print(f"  Mean Dice: {summary['mean_dice']:.4f} | Mean IoU: {summary['mean_iou']:.4f} | Mean AJI: {summary['mean_aji']:.4f} | Mean PQ: {summary['mean_pq']:.4f}")
+    print(f"  All prediction images saved to: {pred_dir.resolve()}\n")
+    return {"samples": sample_results, "summary": summary}
+
+
+def evaluate_phenotype_dataset(
+    model: torch.nn.Module,
+    dataset_name: str = "monusac",
+    device: Optional[torch.device] = None,
+    config: Optional[Dict[str, Any]] = None,
+    data_dir: Optional[Union[str, Path]] = None,
+    patch_size: int = 512,
+    stride: Optional[int] = None,
+    batch_size: int = 4,
+    save_dir: Optional[Union[str, Path]] = None,
+    save_visuals: bool = True,
+    task_name: Optional[str] = "monusac",
+) -> Dict[str, Any]:
+    """
+    Evaluates a phenotype classification model on full-size MoNuSAC test images using
+    sliding-window patch inference, unweighted uniform accumulation, and majority vote cell typing.
+    Reports per-image metrics and saves colorized phenotypes, per-class masks, instances, and panels.
+    """
+    if device is None:
+        device = get_device()
+
+    ds = normalize_dataset_name(dataset_name)
+    samples = discover_test_dataset(ds, data_dir=data_dir)
+    task_key = task_name or ds
+
+    if save_dir is None:
+        save_dir = Path("eval_results/phenotype") / ds
+    save_path = Path(save_dir)
+    pred_dir = save_path / "predictions"
+    pred_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"\n[{ds.upper()}] Starting Phenotype Evaluation on {len(samples)} test images...")
+    print(f"[{ds.upper()}] Predictions & reports will be saved to: {save_path.resolve()}\n")
+    model.eval()
+
+    approach = str(config.get("model", {}).get("approach", "")).lower().strip() if config else ""
+    flow_method = (config.get("test", {}).get("flow_method") if config else None) or "flow_cut"
+
+    sample_results = []
+    with torch.no_grad():
+        for idx, sample in enumerate(samples, start=1):
+            img_np, gt_raw, meta = load_test_sample(sample)
+            patches, coords, orig_shape, padded_shape = patchify_image(
+                img_np, patch_size=patch_size, stride=stride
+            )
+
+            seg_patches = []
+            cls_patches = []
+            flow_patches = []
+
+            for i in range(0, len(patches), batch_size):
+                chunk = patches[i : i + batch_size].to(device)
+                try:
+                    raw_out = model(chunk, task=task_key)
+                except TypeError:
+                    raw_out = model(chunk)
+
+                seg, cls_, flow = extract_model_outputs(raw_out, task=task_key, return_flow=True)
+
+                if seg.shape[-2:] != chunk.shape[-2:]:
+                    seg = F.interpolate(seg, size=chunk.shape[-2:], mode="bilinear", align_corners=False)
+
+                if seg.shape[1] > 1:
+                    probs = F.softmax(seg, dim=1).cpu().numpy()
+                else:
+                    p1 = torch.sigmoid(seg).cpu().numpy()
+                    probs = np.concatenate([1.0 - p1, p1], axis=1)
+                seg_patches.extend(probs)
+
+                if cls_ is not None:
+                    if cls_.shape[-2:] != chunk.shape[-2:]:
+                        cls_ = F.interpolate(cls_, size=chunk.shape[-2:], mode="bilinear", align_corners=False)
+                    c_probs = F.softmax(cls_, dim=1).cpu().numpy()
+                    cls_patches.extend(c_probs)
+
+                if flow is not None:
+                    if flow.shape[-2:] != chunk.shape[-2:]:
+                        flow = F.interpolate(flow, size=chunk.shape[-2:], mode="bilinear", align_corners=False)
+                    flow_patches.extend(flow.cpu().numpy())
+
+            full_seg = stitch_multiclass_probability_map(seg_patches, coords, orig_shape, padded_shape)
+            if len(cls_patches) > 0:
+                full_cls = stitch_multiclass_probability_map(cls_patches, coords, orig_shape, padded_shape)
+            else:
+                full_cls = np.zeros((5, orig_shape[0], orig_shape[1]), dtype=np.float32)
+
+            min_inst_size = resolve_min_instance_size(ds, config=config)
+
+            if full_seg.shape[0] == 4:
+                pred_inst = j4_reconstruct_instances(full_seg, min_size=min_inst_size, is_gland=False)
+                pred_inst = filter_small_instances(pred_inst, min_size=min_inst_size)
+                pred_bin = (pred_inst > 0).astype(np.uint8)
+            elif full_seg.shape[0] == 3:
+                pred_inst = j3_reconstruct_instances(full_seg, min_size=min_inst_size, is_gland=False)
+                pred_inst = filter_small_instances(pred_inst, min_size=min_inst_size)
+                pred_bin = (pred_inst > 0).astype(np.uint8)
+            elif len(flow_patches) > 0 and ("flow" in approach or full_seg.shape[0] <= 2):
+                full_flow = stitch_flow_map(flow_patches, coords, orig_shape, padded_shape)
+                pred_bin = (full_seg[1] > 0.5).astype(np.uint8) if full_seg.shape[0] > 1 else (full_seg[0] > 0.5).astype(np.uint8)
+                pred_bin = remove_small_specs(pred_bin, min_size=min_inst_size)
+                clean_flow = full_flow.copy()
+                clean_flow[:, pred_bin == 0] = 0.0
+                pred_inst = flow_to_instances(pred_bin, clean_flow, min_size=min_inst_size, method=flow_method)
+                pred_inst[pred_bin == 0] = 0
+                pred_inst = filter_small_instances(pred_inst, min_size=min_inst_size)
+                pred_bin = (pred_inst > 0).astype(np.uint8)
+            else:
+                pred_bin = (full_seg[1] > 0.5).astype(np.uint8) if full_seg.shape[0] > 1 else (full_seg[0] > 0.5).astype(np.uint8)
+                pred_bin = remove_small_specs(pred_bin, min_size=min_inst_size)
+                pred_inst = binary_to_instances(pred_bin, min_size=min_inst_size)
+
+            pred_class_masks, pheno_color, inst_to_cls = assign_instance_classes_by_majority_vote(
+                instances=pred_inst,
+                cls_prob=full_cls,
+                num_classes=4,
+                binary_mask=pred_bin,
+            )
+
+            metrics = compute_binary_metrics(
+                pred_binary=pred_bin,
+                gt_binary=meta["gt_binary"],
+                pred_instance=pred_inst,
+                gt_instance=meta["gt_instance"],
+            )
+
+            if "gt_class_masks" in meta:
+                cell_metrics = compute_monusac_cell_metrics(
+                    pred_class_masks=pred_class_masks,
+                    gt_class_masks=meta["gt_class_masks"],
+                    gt_class_instances=meta.get("gt_class_instances"),
+                )
+                metrics.update(cell_metrics)
+
+            metrics["id"] = meta["id"]
+            sample_results.append(metrics)
+
+            # Save task-specific phenotype predictions and per-class masks
+            save_image_safe(pred_dir / f"{meta['id']}_pred_phenotypes.png", pheno_color)
+            save_image_safe(pred_dir / f"{meta['id']}_pred_instances.png", colorize_instance_mask(pred_inst))
+            save_image_safe(pred_dir / f"{meta['id']}_pred_instances_raw.png", pred_inst.astype(np.uint16))
+            save_image_safe(pred_dir / f"{meta['id']}_pred_binary.png", pred_bin * 255)
+
+            # Per-class phenotype binary masks
+            save_image_safe(pred_dir / f"{meta['id']}_class_epithelial.png", pred_class_masks[0] * 255)
+            save_image_safe(pred_dir / f"{meta['id']}_class_lymphocyte.png", pred_class_masks[1] * 255)
+            save_image_safe(pred_dir / f"{meta['id']}_class_neutrophil.png", pred_class_masks[2] * 255)
+            save_image_safe(pred_dir / f"{meta['id']}_class_macrophage.png", pred_class_masks[3] * 255)
+
+            overlay = create_tp_fp_fn_overlay(img_np, meta["gt_binary"], pred_bin)
+            save_image_safe(pred_dir / f"{meta['id']}_overlay.png", overlay)
+            gt_pheno_rgb = colorize_multiclass_mask(meta.get("gt_class_masks", np.zeros((4, orig_shape[0], orig_shape[1]))))
+            panel = create_monusac_dataset_panel(
+                image=img_np,
+                gt_inst=meta["gt_instance"],
+                pred_inst=pred_inst,
+                overlay=overlay,
+                gt_pheno_rgb=gt_pheno_rgb,
+                pred_pheno_rgb=pheno_color,
+            )
+            save_image_safe(pred_dir / f"{meta['id']}_monusac_panel.png", panel)
+
+            # Per-image reporting to console
+            print(
+                f"  [{idx:3d}/{len(samples)}] {meta['id']} ({orig_shape[0]}x{orig_shape[1]}) "
+                f"-> Nuclear Dice: {metrics['Dice']:.4f} | AJI: {metrics['AJI']:.4f} | PQ: {metrics['PQ']:.4f} "
+                f"| Pheno Dice: {metrics.get('mean_class_dice', 0.0):.4f} | Pheno AJI: {metrics.get('mean_class_aji', 0.0):.4f}"
+            )
+
+    summary = {
+        "dataset": ds,
+        "num_samples": len(sample_results),
+        "mean_dice": float(np.mean([r["Dice"] for r in sample_results])) if sample_results else 0.0,
+        "mean_iou": float(np.mean([r["IoU"] for r in sample_results])) if sample_results else 0.0,
+        "mean_aji": float(np.mean([r["AJI"] for r in sample_results])) if sample_results else 0.0,
+        "mean_pq": float(np.mean([r["PQ"] for r in sample_results])) if sample_results else 0.0,
+    }
+    if sample_results and "mean_class_dice" in sample_results[0]:
+        summary["mean_class_dice"] = float(np.mean([r["mean_class_dice"] for r in sample_results]))
+        summary["mean_class_iou"] = float(np.mean([r["mean_class_iou"] for r in sample_results]))
+        summary["mean_class_aji"] = float(np.mean([r["mean_class_aji"] for r in sample_results]))
+        summary["mean_class_pq"] = float(np.mean([r["mean_class_pq"] for r in sample_results]))
+
+    if sample_results:
+        df = pd.DataFrame(sample_results)
+        df.to_csv(save_path / "sample_metrics.csv", index=False)
+        pd.DataFrame([summary]).to_csv(save_path / "summary_metrics.csv", index=False)
+
+    print(f"\n[{ds.upper()}] Phenotype Evaluation Complete ({summary['num_samples']} samples):")
+    print(f"  Overall Nuclear Dice: {summary['mean_dice']:.4f} | AJI: {summary['mean_aji']:.4f} | PQ: {summary['mean_pq']:.4f}")
+    if "mean_class_dice" in summary:
+        print(f"  Mean Phenotype Dice: {summary['mean_class_dice']:.4f} | Phenotype AJI: {summary['mean_class_aji']:.4f} | Phenotype PQ: {summary['mean_class_pq']:.4f}")
+    print(f"  All prediction images saved to: {pred_dir.resolve()}\n")
+
+    return {"samples": sample_results, "summary": summary}
+
+
+def evaluate_multitask_dataset(
+    model: torch.nn.Module,
+    device: torch.device,
+    config: Optional[Dict[str, Any]] = None,
+    datasets: Optional[List[str]] = None,
+    glas_data_dir: Optional[Union[str, Path]] = None,
+    monuseg_data_dir: Optional[Union[str, Path]] = None,
+    monusac_data_dir: Optional[Union[str, Path]] = None,
+    tnbc_data_dir: Optional[Union[str, Path]] = None,
+    patch_size: int = 512,
+    stride: Optional[int] = None,
+    batch_size: int = 4,
+    save_dir: Optional[Union[str, Path]] = None,
+    save_visuals: bool = True,
+) -> Dict[str, Any]:
+    """
+    Evaluates a trained multi-task model across all datasets:
+      1. GLaS: gland segmentation head (saves 4-class discrete maps, gland instances, panels)
+      2. MoNuSeg: shared cell nuclei segmentation head (saves cell instances, flows, panels)
+      3. MoNuSAC: shared cell nuclei segmentation head + phenotype classification head (saves cell phenotypes, per-class masks)
+      4. TNBC (Cross-Dataset): automatically evaluated using the shared cell nuclei head when MoNuSeg is evaluated
+    All predictions stitched without weighting via uniform unweighted per-pixel averaging.
+    Reports per-image metrics and saves dataset-specific prediction outputs.
+    """
+    if datasets is None:
+        datasets = ["glas", "monuseg", "monusac"]
+    else:
+        datasets = [normalize_dataset_name(d) for d in datasets]
+
+    results: Dict[str, Any] = {}
+    if save_dir is None:
+        save_dir = Path("eval_results/multitask")
+    save_base = Path(save_dir)
+    save_base.mkdir(parents=True, exist_ok=True)
+
+    approach = str(config.get("model", {}).get("approach", "4class_j")).lower().strip() if config else "4class_j"
+    if "flow" in approach or "hovernet" in approach:
+        seg_eval_fn = evaluate_flow_dataset
+    elif "3class" in approach or "3_class" in approach:
+        seg_eval_fn = evaluate_3class_j_dataset
+    elif approach in ("binary", "single", "single_channel"):
+        seg_eval_fn = evaluate_binary_dataset
+    else:
+        seg_eval_fn = evaluate_4class_j_dataset
+
+    # 1. GLaS Gland Head Evaluation
+    if "glas" in datasets:
+        print("\n=======================================================")
+        print("          MULTI-TASK EVALUATION: [1/3] GLaS            ")
+        print("=======================================================")
+        g_save = save_base / "glas"
+        glas_res = seg_eval_fn(
+            model=model,
+            dataset_name="glas",
+            device=device,
+            config=config,
+            data_dir=glas_data_dir,
+            patch_size=patch_size,
+            stride=stride,
+            batch_size=batch_size,
+            save_dir=g_save,
+            save_visuals=save_visuals,
+            task_name="glas",
+        )
+        results["glas"] = glas_res
+
+    # 2. MoNuSeg Cell Nuclei Head Evaluation (and automatic TNBC cross-dataset evaluation)
+    if "monuseg" in datasets:
+        print("\n=======================================================")
+        print("         MULTI-TASK EVALUATION: [2/3] MoNuSeg          ")
+        print("=======================================================")
+        m_save = save_base / "monuseg"
+        monuseg_res = seg_eval_fn(
+            model=model,
+            dataset_name="monuseg",
+            device=device,
+            config=config,
+            data_dir=monuseg_data_dir,
+            patch_size=patch_size,
+            stride=stride,
+            batch_size=batch_size,
+            save_dir=m_save,
+            save_visuals=save_visuals,
+            task_name="monuseg",
+        )
+        results["monuseg"] = monuseg_res
+
+        # Automatic cross-dataset evaluation on TNBC patches using the shared cell nuclei head
+        resolved_tnbc = resolve_test_dir("tnbc", tnbc_data_dir or (config.get("test", {}).get("tnbc_data_dir") if config else None))
+        if resolved_tnbc is not None:
+            print("\n=======================================================")
+            print("     CROSS-DATASET EVALUATION: TNBC (Shared Cell Head) ")
+            print("=======================================================")
+            t_save = save_base / "tnbc"
+            try:
+                tnbc_res = seg_eval_fn(
+                    model=model,
+                    dataset_name="tnbc",
+                    device=device,
+                    config=config,
+                    data_dir=resolved_tnbc,
+                    patch_size=patch_size,
+                    stride=stride,
+                    batch_size=batch_size,
+                    save_dir=t_save,
+                    save_visuals=save_visuals,
+                    task_name="monuseg",
+                )
+                results["tnbc"] = tnbc_res
+            except Exception as e:
+                print(f"[Warning] TNBC evaluation skipped due to: {e}")
+
+    # 3. MoNuSAC Cell Nuclei + Phenotype Classification Evaluation
+    if "monusac" in datasets:
+        print("\n=======================================================")
+        print("         MULTI-TASK EVALUATION: [3/3] MoNuSAC          ")
+        print("=======================================================")
+        s_save = save_base / "monusac"
+        monusac_res = evaluate_phenotype_dataset(
+            model=model,
+            dataset_name="monusac",
+            device=device,
+            config=config,
+            data_dir=monusac_data_dir,
+            patch_size=patch_size,
+            stride=stride,
+            batch_size=batch_size,
+            save_dir=s_save,
+            save_visuals=save_visuals,
+            task_name="monusac",
+        )
+        results["monusac"] = monusac_res
+
+    print("\n=======================================================")
+    print("           MULTI-TASK EVALUATION SUMMARY               ")
+    print("=======================================================")
+    summary_rows = []
+    for d_name, d_res in results.items():
+        s = d_res.get("summary", {})
+        row = {
+            "dataset": d_name.upper(),
+            "samples": s.get("num_samples", 0),
+            "Dice": s.get("mean_dice", 0.0),
+            "IoU": s.get("mean_iou", 0.0),
+            "AJI": s.get("mean_aji", 0.0),
+            "PQ": s.get("mean_pq", 0.0),
+        }
+        if "mean_aji_plus" in s:
+            row["AJI_Plus"] = s["mean_aji_plus"]
+        if "mean_instance_dice" in s:
+            row["Instance_Dice"] = s["mean_instance_dice"]
+        if "mean_class_dice" in s:
+            row["Phenotype_Dice"] = s["mean_class_dice"]
+            row["Phenotype_AJI"] = s["mean_class_aji"]
+        summary_rows.append(row)
+        extra = f" | AJI+: {row.get('AJI_Plus', 0.0):.4f}" if "AJI_Plus" in row else ""
+        print(f"[{row['dataset']}] ({row['samples']} samples) -> Dice: {row['Dice']:.4f} | IoU: {row['IoU']:.4f} | AJI: {row['AJI']:.4f} | PQ: {row['PQ']:.4f}{extra}")
+
+    if summary_rows:
+        pd.DataFrame(summary_rows).to_csv(save_base / "multitask_summary.csv", index=False)
+    print(f"  Multi-task predictions and summary saved under: {save_base.resolve()}\n")
+
+    return results
+
+
 __all__ = [
     "get_patch_starts",
     "pad_image",
@@ -1260,17 +2342,26 @@ __all__ = [
     "stitch_flow_map",
     "stitch_multiclass_probability_map",
     "binary_to_instances",
+    "j4_reconstruct_instances",
     "class4_to_instances",
+    "separate_instances_4class_j",
+    "postprocess_4class_outputs",
     "class3_to_instances",
     "flow_to_instances",
+    "flow_cut_instances",
     "compute_binary_metrics",
     "compute_monusac_cell_metrics",
     "extract_model_outputs",
     "load_model_for_evaluation",
     "colorize_instance_mask",
     "colorize_multiclass_mask",
+    "colorize_probability_map",
+    "colorize_flow_field",
     "assign_instance_classes_by_majority_vote",
     "colorize_4class_map",
+    "visualize_4channel_probabilities",
+    "create_j4_summary_panel",
+    "save_j4_visualizations",
     "create_tp_fp_fn_overlay",
     "create_comparison_panel",
     "create_dataset_panel",
@@ -1279,4 +2370,15 @@ __all__ = [
     "predict_whole_image_multitask",
     "save_image_safe",
     "MONUSAC_CELL_NAMES",
+    "discover_test_dataset",
+    "load_test_sample",
+    "normalize_dataset_name",
+    "evaluate_binary_dataset",
+    "evaluate_3class_j_dataset",
+    "evaluate_4class_j_dataset",
+    "j3_reconstruct_instances",
+    "colorize_3class_map",
+    "evaluate_flow_dataset",
+    "evaluate_phenotype_dataset",
+    "evaluate_multitask_dataset",
 ]

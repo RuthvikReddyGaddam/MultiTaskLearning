@@ -1,0 +1,106 @@
+experiment:
+  name: glas_binary_sdenetfusion_pointgrad_512px_sde_gray_k3
+  seed: 42
+  output_dir: outputs/binary/glas
+  log_dir: logs/binary/glas
+dataset:
+  name: glas
+  patch_size: 512
+  image_size: 512
+  num_workers: 2
+  pin_memory: true
+  data_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/glas_train_patch_512
+  val_data_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/glas_val_patch_512
+model:
+  name: sdenetfusion_pointgrad
+  task: glas
+  approach: binary
+  encoder:
+    sde_block: Full
+    sd_conv_type: gray
+    bottleneck_kernel: 3
+    in_channels: 3
+    encoder_channels:
+    - 64
+    - 128
+    - 128
+    - 256
+  edge_encoder:
+    in_channels: 3
+    encoder_channels:
+    - 64
+    - 128
+    - 128
+    - 256
+  geometric_encoder:
+    in_channels: 3
+    encoder_channels:
+    - 64
+    - 128
+    - 128
+    - 256
+  bottleneck_kernel: 3
+  decoder:
+    decoder_channels:
+    - 256
+    - 128
+    - 128
+    - 64
+    skip_channels:
+    - 128
+    - 128
+    - 64
+    edge_channels:
+    - 128
+    - 128
+    - 64
+    geometric_channels:
+    - 128
+    - 128
+    - 64
+    embed_dim: 128
+    num_heads: 4
+    r:
+    - 16
+    - 16
+    - 16
+    pooled_sizes:
+    - - 8
+      - 8
+    - - 8
+      - 8
+    - - 16
+      - 16
+    - - 16
+      - 16
+    dropout: 0.0
+training:
+  epochs: 300
+  batch_size: 4
+  gradient_accumulation_steps: 2
+optimizer:
+  name: Adam
+  learning_rate: 0.0001
+  weight_decay: 0.0
+scheduler:
+  name: null
+loss:
+  name: single
+  bce_weight: 1.0
+  dice_weight: 1.0
+  topology_weight: 0.0
+checkpoint:
+  path: checkpoints/binary
+  resume: true
+  save_best: true
+  save_last: true
+test:
+  data_dir: /cluster/VAST/civalab/users/rgnm9/multi task implementation/data/glas_test
+  patch_size: 512
+  stride: 256
+  overlap: 0.5
+  batch_size: 4
+  save_dir: eval_results/binary/glas
+  save_predictions: true
+  save_visuals: true
+  checkpoint_path: checkpoints/binary/glas_binary_sdenetfusion_384/best.pt

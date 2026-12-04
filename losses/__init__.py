@@ -1,21 +1,24 @@
-from .dice_loss import DiceLoss
-from .topology_loss import TopologyAwareLoss
-from .segmentation_classification_topology_loss import SegmentationClassificationTopologyLoss
-from .monusac_loss import build_monusac_loss, MoNuSACTopologyLoss
-from .monuseg_loss import build_monuseg_loss
-from .glas_loss import build_glas_loss
-from .flow_loss import FlowVectorLoss, build_flow_loss
-from .multitask_loss import MultiTaskLoss
+# losses/__init__.py
+from losses.BCELoss import BCELoss
+from losses.DiceLoss import DiceLoss
+from losses.TopologyLoss import TopologyLoss
+from losses.JRegLoss import JRegLoss
+from losses.FlowLoss import FlowLoss
+from losses.Loss import (
+    TaskSpecificLoss,
+    MultiTaskLoss,
+    build_loss,
+    build_task_loss,
+)
 
 __all__ = [
+    "BCELoss",
     "DiceLoss",
-    "TopologyAwareLoss",
-    "SegmentationClassificationTopologyLoss",
-    "MoNuSACTopologyLoss",
-    "build_monusac_loss",
-    "build_monuseg_loss",
-    "build_glas_loss",
-    "FlowVectorLoss",
-    "build_flow_loss",
+    "TopologyLoss",
+    "JRegLoss",
+    "FlowLoss",
+    "TaskSpecificLoss",
     "MultiTaskLoss",
+    "build_loss",
+    "build_task_loss",
 ]

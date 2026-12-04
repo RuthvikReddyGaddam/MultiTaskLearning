@@ -86,7 +86,9 @@ def print_model_summary(
 
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    non_trainable_params = total_params - trainable_params
+    frozen_params = total_params - trainable_params
+    frozen_buffers = sum(b.numel() for b in model.buffers())
+    total_non_trainable = frozen_params + frozen_buffers
 
     model_name = (
         config_dict.get("model", {}).get("name", model.__class__.__name__)
@@ -100,7 +102,10 @@ def print_model_summary(
     print(f"Model Name / Type:        {model_name}")
     print(f"Total Parameters:         {total_params:,}")
     print(f"Trainable Parameters:     {trainable_params:,}")
-    print(f"Non-trainable Parameters: {non_trainable_params:,}")
+    if frozen_buffers > 0:
+        print(f"Non-trainable Parameters: {total_non_trainable:,} ({frozen_params:,} frozen weights + {frozen_buffers:,} frozen structural buffers/kernels)")
+    else:
+        print(f"Non-trainable Parameters: {total_non_trainable:,}")
     print("-" * 80)
     print("Top-Level Module Breakdown:")
     for child_name, child in model.named_children():
