@@ -52,7 +52,7 @@ def _parse_decoder_block(
         skip_channels=tuple(merged.get("skip_channels", (128, 128, 64))),
         embed_dim=int(merged.get("embed_dim", 128)),
         num_heads=int(merged.get("num_heads", 4)),
-        sde_block=tuple(merged.get("sde_block", ("SE_only", "Full", "Full"))),
+        sde_block=tuple(merged.get("sde_block", ("Full", "Full", "Full"))),
         r=tuple(merged.get("r", (16, 16, 8))),
         pooled_sizes=ps,
         dropout=float(merged.get("dropout", 0.1)),

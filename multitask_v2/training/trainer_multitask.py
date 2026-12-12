@@ -134,22 +134,42 @@ class MultiTaskTrainer:
             print(f"[MultiTaskTrainer] Warning: Standalone model export skipped: {e}")
 
     def _log_history(self, epoch: int, metrics: Dict[str, float], run_time: float) -> None:
-        """Appends one epoch metrics row to CSV file (rank 0 only)."""
+        """Appends one epoch metrics row to CSV file (rank 0 only), safely expanding headers if new columns appear."""
         if not self.is_main_process:
             return
         file_exists = os.path.exists(self.history_path)
-        fieldnames = ["epoch", "time_sec", "lr"] + list(metrics.keys())
+        new_fieldnames = ["epoch", "time_sec", "lr"] + list(metrics.keys())
 
-        with open(self.history_path, mode="a", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            if not file_exists:
+        lr = self.optimizer.param_groups[0]["lr"]
+        row = {"epoch": epoch, "time_sec": f"{run_time:.2f}", "lr": f"{lr:.6e}"}
+        for k, v in metrics.items():
+            row[k] = f"{v:.4f}" if isinstance(v, float) else v
+
+        if not file_exists:
+            with open(self.history_path, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=new_fieldnames)
                 writer.writeheader()
+                writer.writerow(row)
+            return
 
-            lr = self.optimizer.param_groups[0]["lr"]
-            row = {"epoch": epoch, "time_sec": f"{run_time:.2f}", "lr": f"{lr:.6e}"}
-            for k, v in metrics.items():
-                row[k] = f"{v:.4f}" if isinstance(v, float) else v
-            writer.writerow(row)
+        with open(self.history_path, mode="r", newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            existing_fields = list(reader.fieldnames or [])
+            missing_fields = [k for k in new_fieldnames if k not in existing_fields]
+            existing_rows = list(reader) if missing_fields else None
+
+        if missing_fields:
+            merged_fields = existing_fields + missing_fields
+            with open(self.history_path, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=merged_fields, extrasaction="ignore")
+                writer.writeheader()
+                for prev in (existing_rows or []):
+                    writer.writerow(prev)
+                writer.writerow(row)
+        else:
+            with open(self.history_path, mode="a", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=existing_fields, extrasaction="ignore")
+                writer.writerow(row)
 
     @staticmethod
     def _log_nan_diagnostics(
@@ -261,6 +281,8 @@ class MultiTaskTrainer:
     def train_one_epoch(self, epoch: int = 1) -> Dict[str, float]:
         """Runs one full training epoch across the multi-task balanced dataloader (uniform or mixed-resolution)."""
         self.model.train()
+        if hasattr(self.criterion, "train"):
+            self.criterion.train()
 
         # Sync epoch across DDP batch sampler & resample minority MoNuSAC classes deterministically
         batch_sampler = getattr(self.train_loader, "batch_sampler", None)
@@ -650,6 +672,15 @@ class MultiTaskTrainer:
                     print("  [Validation] " + " | ".join(val_parts))
                 if comp_str:
                     print(f"  [Loss Components] {comp_str}")
+                if self.val_loader is not None and val_metrics:
+                    val_loss_comps = {
+                        vk[len("val_loss_"):]: vv
+                        for vk, vv in val_metrics.items()
+                        if vk.startswith("val_loss_")
+                    }
+                    val_comp_str = format_loss_components(val_loss_comps)
+                    if val_comp_str:
+                        print(f"  [Val Loss Components] {val_comp_str}")
 
         metric_name = "Best Val Score" if self.val_loader is not None else "Best composite score"
         if self.is_main_process:
@@ -661,7 +692,11 @@ class MultiTaskTrainer:
             return {}
 
         self.model.eval()
+        if hasattr(self.criterion, "eval"):
+            self.criterion.eval()
         total_loss = 0.0
+        val_loss_comp_sum: Dict[str, float] = {}
+        val_loss_comp_cnt: Dict[str, int] = {}
         glas_dice_sum, n_glas = 0.0, 0
         monuseg_dice_sum, n_monuseg = 0.0, 0
         monusac_dice_sum, n_monusac = 0.0, 0
@@ -683,8 +718,16 @@ class MultiTaskTrainer:
                     class_maps = batch_gpu["class_map"]
 
                     preds = self._forward_subbatch(batch_gpu)
-                    loss, _ = self.criterion(preds, batch_gpu)
+                    loss, val_logs = self.criterion(preds, batch_gpu)
                     total_loss += float(loss.detach())
+                    if isinstance(val_logs, dict):
+                        for lk, lv in val_logs.items():
+                            if lk == "total_loss":
+                                continue
+                            val_f = float(lv.detach().item() if isinstance(lv, torch.Tensor) else lv)
+                            if val_f == val_f:
+                                val_loss_comp_sum[lk] = val_loss_comp_sum.get(lk, 0.0) + val_f
+                                val_loss_comp_cnt[lk] = val_loss_comp_cnt.get(lk, 0) + 1
 
                     is_gland = (task_ids == 0)
                     is_monuseg = (task_ids == 1)
@@ -748,6 +791,51 @@ class MultiTaskTrainer:
                             cls_m = compute_multiclass_metrics(p_cls, class_maps[is_monusac])
                             monusac_cls_dice_sum += cls_m["cell_dice"] * k_s
 
+        if self.is_distributed:
+            import torch.distributed as dist
+
+            val_stats = torch.tensor(
+                [
+                    total_loss,
+                    float(num_batches),
+                    glas_dice_sum,
+                    float(n_glas),
+                    monuseg_dice_sum,
+                    float(n_monuseg),
+                    monusac_dice_sum,
+                    float(n_monusac),
+                    monusac_cls_dice_sum,
+                ],
+                dtype=torch.float64,
+                device=self.device,
+            )
+            dist.all_reduce(val_stats, op=dist.ReduceOp.SUM)
+            (
+                total_loss,
+                num_batches_f,
+                glas_dice_sum,
+                n_glas_f,
+                monuseg_dice_sum,
+                n_monuseg_f,
+                monusac_dice_sum,
+                n_monusac_f,
+                monusac_cls_dice_sum,
+            ) = val_stats.tolist()
+            num_batches = int(round(num_batches_f))
+            n_glas = int(round(n_glas_f))
+            n_monuseg = int(round(n_monuseg_f))
+            n_monusac = int(round(n_monusac_f))
+
+            gathered_comps = [None for _ in range(self.world_size)]
+            dist.all_gather_object(gathered_comps, (val_loss_comp_sum, val_loss_comp_cnt))
+            val_loss_comp_sum = {}
+            val_loss_comp_cnt = {}
+            for r_sum, r_cnt in gathered_comps:
+                for lk, lv in r_sum.items():
+                    val_loss_comp_sum[lk] = val_loss_comp_sum.get(lk, 0.0) + lv
+                for lk, lc in r_cnt.items():
+                    val_loss_comp_cnt[lk] = val_loss_comp_cnt.get(lk, 0) + lc
+
         val_glas_dice = glas_dice_sum / max(1, n_glas)
         val_monusac_dice = monusac_dice_sum / max(1, n_monusac)
         val_monusac_cell_dice = monusac_cls_dice_sum / max(1, n_monusac)
@@ -774,6 +862,9 @@ class MultiTaskTrainer:
                 "val_monusac_cell_dice": val_monusac_cell_dice,
                 "val_score": val_score,
             }
+
+        for lk, lsum in sorted(val_loss_comp_sum.items()):
+            val_dict[f"val_loss_{lk}"] = lsum / max(1, val_loss_comp_cnt.get(lk, 1))
 
         return val_dict
 

@@ -42,7 +42,7 @@ class ImageEncoder(nn.Module):
         in_channels: int = 3,
         out_channels: tuple = (64, 128, 128, 256),
         r: int = 3,
-        bottleneck_kernel: int = 1,
+        bottleneck_kernel: int = 3,
         sde_block: str = "Full",
         sd_conv_type: str = "learned",
         **kwargs,

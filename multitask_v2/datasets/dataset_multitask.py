@@ -350,7 +350,7 @@ def create_multitask_dataloader(config: Dict[str, Any]) -> DataLoader:
         sac_gen.manual_seed(seed)
         monusac_ds = ClassBalancedMoNuSACDataset(
             monusac_ds,
-            patches_per_class=int(d_cfg.get("patches_per_class", 80)),
+            patches_per_class=int(d_cfg.get("patches_per_class", 120)),
             generator=sac_gen,
             verbose=(rank == 0),
         )
@@ -361,11 +361,29 @@ def create_multitask_dataloader(config: Dict[str, Any]) -> DataLoader:
     else:
         monuseg_ds = None
 
+    aug_kwargs: Dict[str, Any] = {}
+    for aug_key in (
+        "p_affine",
+        "p_elastic",
+        "p_jitter",
+        "affine_degrees",
+        "affine_translate",
+        "affine_scale",
+        "jitter_brightness",
+        "jitter_contrast",
+        "jitter_saturation",
+        "jitter_hue",
+        "p_noise",
+    ):
+        if aug_key in d_cfg:
+            aug_kwargs[aug_key] = d_cfg[aug_key]
+
     spatial_aug = MultiTaskSpatialAugmentor(
         p_hflip=0.5,
         p_vflip=0.5,
         p_rot90=0.5,
         color_jitter=bool(d_cfg.get("color_jitter", True)),
+        **aug_kwargs,
     )
 
     dataset = MultiTaskDataset(

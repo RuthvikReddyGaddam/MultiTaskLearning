@@ -36,7 +36,7 @@ class Decoder(nn.Module):
         ),
         embed_dim: int = 128,
         sde_block=(
-            "SE_only",
+            "Full",
             "Full",
             "Full"
         ),

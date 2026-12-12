@@ -36,7 +36,7 @@ class MultiTaskSpatialAugmentor:
             p_vflip = p_flip
 
         self.min_valid_pixels = int(min_valid_pixels)
-        p_jitter = 0.30 if color_jitter else 0.0
+        p_jitter = float(kwargs.pop("p_jitter", 0.80)) if color_jitter else 0.0
 
         self.transform = get_train_transforms(
             p_hflip=p_hflip,

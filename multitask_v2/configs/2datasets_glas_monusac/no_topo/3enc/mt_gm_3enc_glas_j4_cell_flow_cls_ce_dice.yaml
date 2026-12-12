@@ -17,7 +17,7 @@ dataset:
   monusac_dir: data/monusac_train_patch_256
   monusac_val_dir: data/monusac_val_patch_256
   class_balance_monusac: true
-  patches_per_class: 160
+  patches_per_class: 120
   glas_use_full_boundary: true
   color_jitter: true
   num_workers: 4
@@ -70,7 +70,7 @@ model:
     embed_dim: 128
     num_heads: 4
     sde_block:
-    - SE_only
+    - Full
     - Full
     - Full
     r:
@@ -100,7 +100,7 @@ model:
     embed_dim: 128
     num_heads: 4
     sde_block:
-    - SE_only
+    - Full
     - Full
     - Full
     r:
@@ -168,7 +168,7 @@ training:
   epochs: 300
   batch_size: 8
   gradient_accumulation_steps: 1
-  optimizer: adamw
+  optimizer: adam
   lr: 0.0002
   weight_decay: 0.0001
   scheduler: cosine

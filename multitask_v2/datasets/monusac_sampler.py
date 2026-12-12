@@ -28,7 +28,7 @@ class ClassBalancedMoNuSACDataset(Dataset):
     def __init__(
         self,
         base_dataset: Dataset,
-        patches_per_class: int = 160,
+        patches_per_class: int = 120,
         generator: Optional[torch.Generator] = None,
         force_recompute_stats: bool = False,
         verbose: bool = True,

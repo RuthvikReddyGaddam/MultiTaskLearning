@@ -3029,6 +3029,9 @@ def evaluate_phenotype_dataset(
     model.eval()
 
     approach = str(config.get("model", {}).get("approach", "")).lower().strip() if config else ""
+    enable_cell_flow = bool(config.get("model", {}).get("enable_cell_flow", False)) if config else False
+    cell_cfg_approach = str(config.get("loss", {}).get("monusac", {}).get("approach", "")).lower().strip() if config else ""
+    use_cell_flow = (enable_cell_flow or ("flow" in approach) or ("flow" in cell_cfg_approach)) if config else True
     flow_method = (config.get("test", {}).get("flow_method") if config else None) or "flow_cut"
 
     sample_results = []
@@ -3103,7 +3106,7 @@ def evaluate_phenotype_dataset(
                 pred_inst = j3_reconstruct_instances(full_seg, min_size=min_inst_size, is_gland=False)
                 pred_inst = filter_small_instances(pred_inst, min_size=min_inst_size)
                 pred_bin = (pred_inst > 0).astype(np.uint8)
-            elif len(flow_patches) > 0 and ("flow" in approach or full_seg.shape[0] <= 2):
+            elif len(flow_patches) > 0 and use_cell_flow:
                 full_flow = stitch_flow_map(flow_patches, coords, orig_shape, padded_shape)
                 pred_bin = (full_seg[1] > 0.5).astype(np.uint8) if full_seg.shape[0] > 1 else (full_seg[0] > 0.5).astype(np.uint8)
                 pred_bin = remove_small_specs(pred_bin, min_size=min_inst_size)

@@ -169,7 +169,7 @@ def build_optimizer(model: torch.nn.Module, config: Dict[str, Any]) -> torch.opt
     opt_cfg = config.get("optimizer", {})
     train_cfg = config.get("training", {})
 
-    opt_name = str(opt_cfg.get("name", train_cfg.get("optimizer", "adamw"))).lower().strip()
+    opt_name = str(opt_cfg.get("name", train_cfg.get("optimizer", "adam"))).lower().strip()
     lr = float(opt_cfg.get("learning_rate", opt_cfg.get("lr", train_cfg.get("learning_rate", train_cfg.get("lr", 1e-4)))))
     weight_decay = float(opt_cfg.get("weight_decay", train_cfg.get("weight_decay", 1e-5)))
     eps = float(opt_cfg.get("eps", 1e-8))

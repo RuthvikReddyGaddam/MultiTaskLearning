@@ -329,7 +329,7 @@ class TriModalDecoder(nn.Module):
         edge_channels: Tuple[int, ...] = (256, 128, 128, 64),
         geometry_channels: Tuple[int, ...] = (256, 128, 128, 64),
         embed_dim: int = 128,
-        sde_block: Tuple[str, ...] = ("SE_only", "Full", "Full"),
+        sde_block: Tuple[str, ...] = ("Full", "Full", "Full"),
         r: Tuple[int, ...] = (16, 16, 8),
         dropout: float = 0.0,
         pooled_sizes: Tuple[Tuple[int, int], ...] = (

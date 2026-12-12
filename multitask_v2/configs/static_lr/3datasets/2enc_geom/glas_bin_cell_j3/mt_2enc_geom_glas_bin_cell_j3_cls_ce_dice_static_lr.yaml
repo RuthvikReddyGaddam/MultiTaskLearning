@@ -1,0 +1,199 @@
+# 2-Encoder (Image + Geometric) Two-Decoder Static-LR Config (mt_2enc_geom_glas_bin_cell_j3_cls_ce_dice_static_lr) — 3-Dataset (GLaS + MoNuSeg + MoNuSAC, 1:2:2)
+#   - gland_decoder (512px GLaS): 1-ch Binary (BCE + Dice) + No TopologyLoss
+#   - cell_decoder  (256px MoNuSeg + MoNuSAC): 3-ch J-Reg + Dice (Touching Boundary Class 2, Flow-Free) + MoNuSAC Phenotype Weighted CE + BatchDice
+#   - Static LR: Adam (lr=1e-4, weight_decay=0.0, scheduler=none, warmup_epochs=0)
+
+experiment:
+  name: mt_2enc_geom_glas_bin_cell_j3_cls_ce_dice_static_lr
+  seed: 42
+  log_dir: logs/multitask
+dataset:
+  subsets:
+  - glas
+  - monuseg
+  - monusac
+  glas_patch_size: 512
+  cell_patch_size: 256
+  glas_dir: data/glas_train_patch_512
+  glas_val_dir: data/glas_val_patch_512
+  monuseg_dir: data/monuseg_train_patch_256
+  monuseg_val_dir: data/monuseg_val_patch_256
+  monusac_dir: data/monusac_train_patch_256
+  monusac_val_dir: data/monusac_val_patch_256
+  class_balance_monusac: true
+  patches_per_class: 120
+  glas_use_full_boundary: false
+  color_jitter: true
+  num_workers: 4
+  pin_memory: true
+  task_ratio:
+  - 1
+  - 2
+  - 2
+model:
+  name: two_encoder_two_decoders
+  multitask: true
+  approach: cell_j3
+  enable_cell_flow: false
+  image_encoder:
+    in_channels: 3
+    encoder_channels:
+    - 64
+    - 128
+    - 128
+    - 256
+    sde_r: 3
+    sde_block: Full
+    sd_conv_type: gray
+    bottleneck_kernel: 3
+  geometric_encoder:
+    enabled: true
+    in_channels: 3
+    encoder_channels:
+    - 64
+    - 128
+    - 128
+    - 256
+  gland_decoder:
+    decoder_channels:
+    - 256
+    - 128
+    - 128
+    - 64
+    skip_channels:
+    - 128
+    - 128
+    - 64
+    embed_dim: 128
+    num_heads: 4
+    sde_block:
+    - Full
+    - Full
+    - Full
+    r:
+    - 16
+    - 16
+    - 8
+    pooled_sizes:
+    - - 32
+      - 32
+    - - 32
+      - 32
+    - - 64
+      - 64
+    - - 64
+      - 64
+    dropout: 0.1
+  cell_decoder:
+    decoder_channels:
+    - 256
+    - 128
+    - 128
+    - 64
+    skip_channels:
+    - 128
+    - 128
+    - 64
+    embed_dim: 128
+    num_heads: 4
+    sde_block:
+    - Full
+    - Full
+    - Full
+    r:
+    - 16
+    - 16
+    - 8
+    pooled_sizes:
+    - - 16
+      - 16
+    - - 16
+      - 16
+    - - 32
+      - 32
+    - - 32
+      - 32
+    dropout: 0.1
+  heads:
+    segmentation:
+      num_gland_classes: 1
+      num_cell_classes: 3
+      gland_num_layers: 1
+      cell_num_layers: 1
+    flow:
+      num_layers: 1
+    classification:
+      num_classes: 5
+      num_layers: 2
+loss:
+  name: multitask
+  task_weights:
+    glas: 1.0
+    monuseg: 1.0
+    monusac: 1.2
+  glas:
+    approach: binary
+    bce_weight: 1.0
+    dice_weight: 1.0
+    topology_weight: 0.0
+    flow_weight: 0.0
+  monuseg:
+    approach: 3class_j
+    bce_weight: 0.0
+    ce_weight: 1.0
+    dice_weight: 1.0
+    j_reg_weight: 0.1
+    lambda_const: 0.5
+    flow_weight: 0.0
+  monusac:
+    approach: 3class_j
+    bce_weight: 0.0
+    ce_weight: 1.0
+    dice_weight: 1.0
+    j_reg_weight: 0.1
+    lambda_const: 0.5
+    flow_weight: 0.0
+    class_ce_weight: 1.0
+    class_dice_weight: 1.0
+    class_j_weight: 0.0
+    class_label_smoothing: 0.05
+    class_weights:
+    - 0.5
+    - 1.0
+    - 1.0
+    - 2.5
+    - 2.0
+    class_dice_include_background: false
+    class_dice_batch_dice: true
+    class_dice_ignore_empty: true
+training:
+  epochs: 300
+  batch_size: 10
+  gradient_accumulation_steps: 1
+  optimizer: adam
+  lr: 0.0001
+  weight_decay: 0.0
+  scheduler: none
+  warmup_epochs: 0
+test:
+  datasets:
+  - glas
+  - monuseg
+  - monusac
+  - tnbc
+  glas_data_dir: data/glas_test
+  monuseg_data_dir: data/MoNuSegTestData
+  monusac_data_dir: data/MoNuSAC Testing Data and Annotations
+  tnbc_data_dir: data/TNBC_NucleiSegmentation
+  glas_patch_size: 512
+  glas_stride: 256
+  cell_patch_size: 256
+  cell_stride: 128
+  batch_size: 4
+  flow_method: flow_cut
+  save_dir: eval_results/multitask/mt_2enc_geom_glas_bin_cell_j3_cls_ce_dice_static_lr
+  save_visuals: true
+  checkpoint_path: checkpoints/multitask/mt_2enc_geom_glas_bin_cell_j3_cls_ce_dice_static_lr/best.pt
+checkpoint:
+  path: checkpoints/multitask
+  resume: true

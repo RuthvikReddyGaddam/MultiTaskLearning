@@ -167,7 +167,7 @@ def main():
     parser.add_argument("--data_dir", type=Path, default=None)
     parser.add_argument("--output_dir", type=Path, default=None)
     parser.add_argument("--patch_size", type=int, default=None)
-    parser.add_argument("--stride", type=int, default=None)
+    parser.add_argument("--stride", type=int, default=None, help="Optional fixed stride. If omitted, uses adaptive stride (minimum patches with evenly distributed overlap).")
     parser.add_argument("--save_previews", action="store_true", default=True, help="Save full-size previews in data folder (default: True).")
     parser.add_argument("--no_previews", action="store_false", dest="save_previews", help="Disable preview generation.")
     parser.add_argument("--preview_dir", type=Path, default=None, help="Directory to save full-size previews (defaults to data/previews/monusac).")

@@ -129,7 +129,7 @@ class TestMultiTaskV2Fixes(unittest.TestCase):
         self.assertLess(loss.item(), 0.01)
 
     def test_flow_vector_preserving_augmentation(self):
-        tf = TorchvisionTrainTransform(p_hflip=1.0, p_vflip=0.0, p_rot90=0.0, p_jitter=0.0)
+        tf = TorchvisionTrainTransform(p_hflip=1.0, p_vflip=0.0, p_rot90=0.0, p_affine=0.0, p_jitter=0.0)
         sample = {
             "image": torch.zeros(3, 8, 8),
             "binary_mask": torch.ones(1, 8, 8),
@@ -138,6 +138,18 @@ class TestMultiTaskV2Fixes(unittest.TestCase):
         out = tf(sample)
         self.assertTrue(torch.allclose(out["flow"][0], torch.full((8, 8), 0.6), atol=1e-5))
         self.assertTrue(torch.allclose(out["flow"][1], torch.full((8, 8), -0.8), atol=1e-5))
+
+        # Verify stronger RGB ColorJitter + Gaussian noise keep images finite in [0, 1] and leave masks untouched
+        tf_rgb = TorchvisionTrainTransform(
+            p_hflip=0.0, p_vflip=0.0, p_rot90=0.0, p_affine=0.0, p_elastic=0.0, p_jitter=1.0, p_noise=1.0
+        )
+        rgb_in = torch.full((3, 16, 16), 0.5)
+        mask_in = torch.ones(1, 16, 16)
+        out_rgb = tf_rgb({"image": rgb_in.clone(), "binary_mask": mask_in.clone(), "flow": torch.zeros(2, 16, 16)})
+        self.assertTrue(torch.isfinite(out_rgb["image"]).all())
+        self.assertGreaterEqual(float(out_rgb["image"].min()), 0.0)
+        self.assertLessEqual(float(out_rgb["image"].max()), 1.0)
+        self.assertTrue(torch.equal(out_rgb["binary_mask"], mask_in))
 
     def test_mixed_resolution_1ch_glas_and_gradient_isolation(self):
         cfg = _shrink_cfg(load_config(str(PROJECT_ROOT / "configs/multitask_3enc_two_decoders.yaml")))
@@ -195,10 +207,16 @@ class TestMultiTaskV2Fixes(unittest.TestCase):
                 "gray",
                 f"Expected image_encoder.sd_conv_type == 'gray' in {any_cfg}",
             )
+            glas_ps = int(loaded.get("dataset", {}).get("glas_patch_size", 512))
+            expected_gland_pooled = (
+                [[16, 16], [16, 16], [32, 32], [32, 32]]
+                if glas_ps == 256
+                else [[32, 32], [32, 32], [64, 64], [64, 64]]
+            )
             self.assertEqual(
                 loaded.get("model", {}).get("gland_decoder", {}).get("pooled_sizes"),
-                [[32, 32], [32, 32], [64, 64], [64, 64]],
-                f"Expected gland_decoder.pooled_sizes == [[32, 32], [32, 32], [64, 64], [64, 64]] in {any_cfg}",
+                expected_gland_pooled,
+                f"Expected gland_decoder.pooled_sizes == {expected_gland_pooled} for glas_patch_size={glas_ps} in {any_cfg}",
             )
             self.assertEqual(
                 loaded.get("model", {}).get("cell_decoder", {}).get("pooled_sizes"),
@@ -233,17 +251,21 @@ class TestMultiTaskV2Fixes(unittest.TestCase):
             for req_key in ("glas_data_dir", "monuseg_data_dir", "monusac_data_dir", "tnbc_data_dir", "save_dir", "checkpoint_path"):
                 self.assertIn(req_key, t_cfg, f"Missing test.{req_key} in {any_cfg}")
 
+        static_lr_cfgs = sorted((PROJECT_ROOT / "configs/static_lr").rglob("*.yaml"))
+        self.assertEqual(len(static_lr_cfgs), 288, f"Expected 288 static_lr configs, found {len(static_lr_cfgs)}")
+
         cfg_files = sorted(
             list((PROJECT_ROOT / "configs").glob("multitask_*_two_decoders.yaml"))
             + list((PROJECT_ROOT / "configs/3datasets").rglob("*.yaml"))
             + list((PROJECT_ROOT / "configs/2datasets_glas_monusac").rglob("*.yaml"))
+            + static_lr_cfgs
         )
-        self.assertGreaterEqual(len(cfg_files), 50, f"Expected >= 50 configs (2 root + 24 3datasets + 24 2datasets_glas_monusac), found {len(cfg_files)}")
+        self.assertGreaterEqual(len(cfg_files), 338, f"Expected >= 338 configs (50 base + 288 static_lr), found {len(cfg_files)}")
 
         # Verify pre-created slurm_logs directory and single-node 1-GPU invariants across all .slurm scripts
         self.assertTrue((PROJECT_ROOT / "slurm_logs").is_dir(), f"Missing SLURM log directory: {PROJECT_ROOT / 'slurm_logs'}")
         all_slurm_files = sorted((PROJECT_ROOT / "jobs").rglob("*.slurm"))
-        self.assertGreaterEqual(len(all_slurm_files), 50, f"Expected >= 50 SLURM scripts, found {len(all_slurm_files)}")
+        self.assertGreaterEqual(len(all_slurm_files), 338, f"Expected >= 338 SLURM scripts, found {len(all_slurm_files)}")
         for slurm_path in all_slurm_files:
             slurm_text = slurm_path.read_text()
             self.assertIn("#SBATCH --nodes=1", slurm_text, f"Expected --nodes=1 in {slurm_path}")
@@ -254,7 +276,12 @@ class TestMultiTaskV2Fixes(unittest.TestCase):
             self.assertNotIn("torchrun", slurm_text, f"Unexpected torchrun in single-GPU job {slurm_path}")
             self.assertNotIn("srun", slurm_text, f"Unexpected srun in single-node job {slurm_path}")
             self.assertIn('export PYTHONPATH="$PROJECT_DIR${PYTHONPATH:+:$PYTHONPATH}"', slurm_text, f"Missing safe PYTHONPATH export in {slurm_path}")
-            self.assertIn('python -u scripts/train_multitask.py --config "$CONFIG"', slurm_text, f"Missing single-GPU train command in {slurm_path}")
+            expected_train_cmd = (
+                'python -u scripts/train_multitask_256.py --config "$CONFIG"'
+                if "glas_256" in slurm_path.parts
+                else 'python -u scripts/train_multitask.py --config "$CONFIG"'
+            )
+            self.assertIn(expected_train_cmd, slurm_text, f"Missing single-GPU train command ({expected_train_cmd}) in {slurm_path}")
 
         # Verify every YAML config has a 1-to-1 matching .slurm job and builds model + loss + optimizer cleanly
         for cfg_path in cfg_files:
@@ -273,6 +300,31 @@ class TestMultiTaskV2Fixes(unittest.TestCase):
                 "gray",
                 f"Expected image_encoder.sd_conv_type == 'gray' in {cfg_path}",
             )
+            self.assertEqual(
+                raw_cfg.get("model", {}).get("image_encoder", {}).get("bottleneck_kernel"),
+                3,
+                f"Expected image_encoder.bottleneck_kernel == 3 in {cfg_path}",
+            )
+            self.assertEqual(
+                raw_cfg.get("model", {}).get("gland_decoder", {}).get("sde_block"),
+                ["Full", "Full", "Full"],
+                f"Expected gland_decoder.sde_block == ['Full', 'Full', 'Full'] in {cfg_path}",
+            )
+            self.assertEqual(
+                raw_cfg.get("model", {}).get("cell_decoder", {}).get("sde_block"),
+                ["Full", "Full", "Full"],
+                f"Expected cell_decoder.sde_block == ['Full', 'Full', 'Full'] in {cfg_path}",
+            )
+            self.assertEqual(
+                raw_cfg.get("training", {}).get("optimizer"),
+                "adam",
+                f"Expected training.optimizer == 'adam' in {cfg_path}",
+            )
+            self.assertEqual(
+                raw_cfg.get("dataset", {}).get("patches_per_class"),
+                120,
+                f"Expected dataset.patches_per_class == 120 in {cfg_path}",
+            )
             if "2datasets_glas_monusac" in rel_yaml.parts:
                 self.assertEqual(raw_cfg["dataset"]["subsets"], ["glas", "monusac"], f"Expected 2-dataset subsets in {cfg_path}")
                 self.assertNotIn("monuseg_dir", raw_cfg["dataset"], f"Unexpected monuseg_dir in 2-dataset config {cfg_path}")
@@ -288,14 +340,27 @@ class TestMultiTaskV2Fixes(unittest.TestCase):
             loss_fn = build_loss(shrunk)
             opt = build_optimizer(m, shrunk)
             self.assertIsNotNone(loss_fn)
+            self.assertIs(type(opt), torch.optim.Adam, f"Expected torch.optim.Adam for {cfg_path}")
             self.assertAlmostEqual(opt.param_groups[0]["lr"], float(raw_cfg["training"]["lr"]), places=8)
+            if cfg_path.stem.endswith("_static_lr"):
+                from scripts.script_utils import build_scheduler
+                self.assertAlmostEqual(float(raw_cfg["training"]["lr"]), 1.0e-4, places=8)
+                self.assertEqual(float(raw_cfg["training"]["weight_decay"]), 0.0)
+                self.assertEqual(raw_cfg["training"]["scheduler"], "none")
+                self.assertIsNone(build_scheduler(opt, raw_cfg))
             if float(raw_cfg["loss"].get("glas", {}).get("j_reg_weight", 0.0)) > 0.0:
                 self.assertGreater(float(raw_cfg["loss"]["glas"].get("dice_weight", 0.0)), 0.0, f"Missing dice_weight on J-Reg GLaS config: {cfg_path}")
                 self.assertIsNotNone(loss_fn.glas_loss.dice)
+            if float(raw_cfg["loss"].get("monuseg", {}).get("j_reg_weight", 0.0)) > 0.0:
+                self.assertGreater(float(raw_cfg["loss"]["monuseg"].get("dice_weight", 0.0)), 0.0, f"Missing dice_weight on J-Reg MoNuSeg config: {cfg_path}")
+                self.assertIsNotNone(loss_fn.monuseg_loss.dice)
+            if float(raw_cfg["loss"].get("monusac", {}).get("j_reg_weight", 0.0)) > 0.0:
+                self.assertGreater(float(raw_cfg["loss"]["monusac"].get("dice_weight", 0.0)), 0.0, f"Missing dice_weight on J-Reg MoNuSAC config: {cfg_path}")
+                self.assertIsNotNone(loss_fn.monusac_loss.dice)
             if float(raw_cfg["loss"].get("monusac", {}).get("class_j_weight", 0.0)) > 0.0:
                 self.assertGreater(float(raw_cfg["loss"]["monusac"].get("class_dice_weight", 0.0)), 0.0, f"Missing class_dice_weight on J-Reg MoNuSAC config: {cfg_path}")
                 self.assertIsNotNone(loss_fn.monusac_loss.class_dice)
-            if "with_topo" in rel_yaml.parts:
+            if "with_topo" in rel_yaml.parts or "_topo_" in cfg_path.stem:
                 self.assertGreater(float(raw_cfg["loss"]["glas"].get("topology_weight", 0.0)), 0.0, f"Expected topology_weight > 0 in {cfg_path}")
                 self.assertIsNotNone(loss_fn.glas_loss.topo)
             else:
@@ -418,8 +483,31 @@ class TestMultiTaskV2Fixes(unittest.TestCase):
             self.assertTrue(np.isfinite(train_m["loss"]))
             self.assertEqual(train_m["cell_bin_dice"], train_m["monusac_bin_dice"])
             self.assertNotIn("val_monuseg_dice", val_m)
+            self.assertNotIn("val_loss_monuseg_total", val_m)
+            for req_val_key in (
+                "val_loss_glas_total",
+                "val_loss_monusac_total",
+                "val_loss_monusac_bce",
+                "val_loss_monusac_dice",
+                "val_loss_monusac_flow",
+                "val_loss_monusac_class_ce",
+                "val_loss_monusac_class_dice",
+            ):
+                self.assertIn(req_val_key, val_m, f"Missing per-head val loss key: {req_val_key}")
+                self.assertTrue(np.isfinite(val_m[req_val_key]))
             expected_val_score = (val_m["val_glas_dice"] + val_m["val_monusac_dice"] + val_m["val_monusac_cell_dice"]) / 3.0
             self.assertAlmostEqual(val_m["val_score"], expected_val_score, places=6)
+
+            # Verify per-head validation losses are persisted to history.csv (including header expansion)
+            combined = dict(train_m)
+            combined.update(val_m)
+            trainer._log_history(epoch=1, metrics=combined, run_time=1.0)
+            import csv as _csv
+            with open(trainer.history_path, "r", encoding="utf-8") as hf:
+                hist_rows = list(_csv.DictReader(hf))
+            self.assertEqual(len(hist_rows), 1)
+            self.assertIn("val_loss_glas_total", hist_rows[0])
+            self.assertIn("val_loss_monusac_class_ce", hist_rows[0])
 
     def test_real_mixed_resolution_dataloaders(self):
         cfg = load_config(str(PROJECT_ROOT / "configs/multitask_3enc_two_decoders.yaml"))
@@ -428,7 +516,7 @@ class TestMultiTaskV2Fixes(unittest.TestCase):
         train_loader = create_multitask_dataloader(cfg)
         val_loader = create_multitask_val_dataloader(cfg)
         self.assertIsNotNone(val_loader)
-        self.assertEqual(len(train_loader), 160)
+        self.assertEqual(len(train_loader), 132)
 
         batch = next(iter(train_loader))
         self.assertTrue(batch["mixed_resolution"])
@@ -483,7 +571,7 @@ class TestMultiTaskV2Fixes(unittest.TestCase):
         self.assertEqual(len(np.unique(inst_march)) - 1, 2)
 
         # After hflip+vflip via TorchvisionTrainTransform, post-processing must STILL separate 2 circles
-        tf = TorchvisionTrainTransform(p_hflip=1.0, p_vflip=1.0, p_rot90=0.0, p_jitter=0.0)
+        tf = TorchvisionTrainTransform(p_hflip=1.0, p_vflip=1.0, p_rot90=0.0, p_affine=0.0, p_jitter=0.0)
         out = tf({
             "image": torch.zeros(3, 64, 64),
             "binary_mask": torch.from_numpy(bin_mask).float().unsqueeze(0),
@@ -491,6 +579,31 @@ class TestMultiTaskV2Fixes(unittest.TestCase):
         })
         inst_aug = flow_directional_cut_instances(out["binary_mask"].squeeze(0).numpy(), out["flow"].numpy(), min_size=10)
         self.assertEqual(len(np.unique(inst_aug)) - 1, 2)
+
+        # After continuous vector-preserving affine (rotation + scale + translation), flow_cut must STILL separate 2 circles
+        torch.manual_seed(7)
+        tf_aff = TorchvisionTrainTransform(
+            p_hflip=0.0,
+            p_vflip=0.0,
+            p_rot90=0.0,
+            p_affine=1.0,
+            affine_degrees=25.0,
+            affine_translate=0.04,
+            affine_scale=(0.90, 1.10),
+            p_jitter=0.0,
+        )
+        out_aff = tf_aff({
+            "image": torch.zeros(3, 64, 64),
+            "binary_mask": torch.from_numpy(bin_mask).float().unsqueeze(0),
+            "flow": torch.from_numpy(hv).float(),
+        })
+        fg_aff = out_aff["binary_mask"].squeeze(0).numpy() > 0.5
+        flow_aff = out_aff["flow"].numpy()
+        # Background flow must be strictly zero and foreground flow bounded in [-1, 1]
+        self.assertAlmostEqual(float(np.abs(flow_aff[:, ~fg_aff]).max()), 0.0, places=6)
+        self.assertLessEqual(float(np.abs(flow_aff).max()), 1.0 + 1e-5)
+        inst_aff = flow_directional_cut_instances(fg_aff.astype(np.uint8), flow_aff, min_size=10)
+        self.assertEqual(len(np.unique(inst_aff)) - 1, 2)
 
     def test_optimizer_reads_training_lr(self):
         """Verifies build_optimizer respects training.lr (Bug 2)."""
@@ -886,6 +999,15 @@ class TestMultiTaskV2Fixes(unittest.TestCase):
                 self.assertGreater(im.size[0], 1400)
                 self.assertGreater(im.size[1], 1600)
 
+            # Verify flow-free cell_bin skips flow reconstruction even when model returns cell_flow
+            res_sac_bin = evaluate_phenotype_dataset(
+                _DummyEvalModel(cell_ch=1), "monusac", torch.device("cpu"),
+                config={"model": {"approach": "cell_bin", "enable_cell_flow": False}, "loss": {"monusac": {"approach": "binary"}}},
+                data_dir=sac_dir, patch_size=256, stride=256, save_dir=tmp / "eval_sac_bin", save_visuals=True, task_name="monusac"
+            )
+            self.assertFalse((tmp / "eval_sac_bin" / "predictions" / f"{sac_sample['id']}_flow.png").exists())
+            self.assertTrue((tmp / "eval_sac_bin" / "predictions" / f"{sac_sample['id']}_monusac_panel.png").exists())
+
             # Extended create_all_heads_panel test
             all_p = create_all_heads_panel(
                 image=np.zeros((64, 64, 3), dtype=np.uint8),
@@ -946,6 +1068,54 @@ def _ddp_worker_check(rank: int, world_size: int) -> None:
         p_ref = p0.clone()
         dist.broadcast(p_ref, src=0)
         assert torch.allclose(p0, p_ref, atol=1e-6), "DDP parameters diverged across ranks!"
+
+        # Confirm validate_one_epoch aggregates validation metrics across all DDP ranks
+        import tempfile
+        from training.trainer_multitask import MultiTaskTrainer
+
+        # Rank 0 gets perfect GT=1 match if pred>0 or mismatch if pred<0, while Rank 1 gets opposite GT=0,
+        # so unreduced validation would differ between Rank 0 and Rank 1!
+        val_batch = {
+            "mixed_resolution": True,
+            "gland": {
+                "image": gland_img,
+                "task_id": torch.zeros(2, dtype=torch.long),
+                "target_4class": torch.full((2, 64, 64), rank, dtype=torch.long),
+                "binary_mask": torch.full((2, 1, 64, 64), float(rank)),
+                "class_map": torch.full((2, 64, 64), -1, dtype=torch.long),
+                "sdf": torch.zeros(2, 1, 64, 64),
+            },
+            "cell": {
+                "image": cell_img,
+                "task_id": torch.tensor([1, 2], dtype=torch.long),
+                "target_4class": torch.full((2, 32, 32), rank, dtype=torch.long),
+                "binary_mask": torch.full((2, 1, 32, 32), float(rank)),
+                "hv_map": torch.zeros(2, 2, 32, 32),
+                "class_map": torch.full((2, 32, 32), rank + 1, dtype=torch.long),
+                "sdf": torch.zeros(2, 1, 32, 32),
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp_exp:
+            cfg_no_resume = copy.deepcopy(cfg)
+            cfg_no_resume.setdefault("checkpoint", {})["resume"] = False
+            trainer = MultiTaskTrainer(
+                model=model,
+                criterion=criterion,
+                optimizer=opt,
+                train_loader=[val_batch],
+                val_loader=[val_batch],
+                device=torch.device("cpu"),
+                config=cfg_no_resume,
+                exp_dir=tmp_exp,
+            )
+            val_metrics = trainer.validate_one_epoch(epoch=1)
+            val_score_t = torch.tensor([val_metrics["val_score"], val_metrics["val_loss"]], dtype=torch.float64)
+            val_score_ref = val_score_t.clone()
+            dist.broadcast(val_score_ref, src=0)
+            assert torch.allclose(val_score_t, val_score_ref, atol=1e-9), (
+                f"DDP validate_one_epoch diverged across ranks: {val_score_t.tolist()} vs {val_score_ref.tolist()}"
+            )
+            assert criterion.training is False, "Expected criterion.eval() during validate_one_epoch"
     finally:
         dist.destroy_process_group()
 

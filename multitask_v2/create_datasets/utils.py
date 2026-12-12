@@ -501,11 +501,23 @@ def load_full_sample(sample_dir: Union[str, Path]) -> Dict[str, Optional[np.ndar
 
 
 def get_patch_starts(dim_len: int, patch_size: int, stride: Optional[int] = None) -> List[int]:
-    """Generates 1D start indices for sliding patches ensuring full dimension coverage."""
+    """
+    Generates 1D start indices for sliding patches ensuring full dimension coverage.
+    When `stride is None`, uses adaptive-stride extraction: computes the minimum
+    number of patches N = ceil(dim_len / patch_size) and distributes start
+    coordinates evenly across [0, dim_len - patch_size] via np.linspace.
+    """
     if dim_len <= patch_size:
         return [0]
     if stride is None:
-        stride = patch_size
+        n = int(np.ceil(dim_len / patch_size))
+        if n <= 1:
+            return [0]
+        starts = np.linspace(0, dim_len - patch_size, n).round().astype(int).tolist()
+        return sorted(list(dict.fromkeys(starts)))
+    stride = int(stride)
+    if stride <= 0:
+        raise ValueError(f"stride must be positive, got {stride}")
     starts = list(range(0, dim_len - patch_size + 1, stride))
     last_start = dim_len - patch_size
     if starts[-1] < last_start:
